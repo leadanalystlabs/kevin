@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AiTM PCAP Detector — Phishing Capture Analysis</title>
-<meta name="description" content="Detect Adversary-in-the-Middle phishing from PCAP file analysis">
+<title>Kevin (PCAP Analyzer) — Lead Analyst Labs</title>
+<meta name="description" content="Detect Adversary-in-the-Middle phishing, RMM impersonation, and cloud-bucket staging from PCAP file analysis">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
@@ -16,20 +16,24 @@
 
 <header class="app-header">
   <div class="header-content">
-    <div class="logo">
+    <a href="https://leadanalystlabs.com/" class="logo" style="text-decoration: none; color: inherit;">
       <svg width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.5">
         <path d="M14 2 L24 7 V15 C24 20 19 24 14 26 C9 24 4 20 4 15 V7 Z"/>
         <path d="M9 14 L12 17 L19 10" stroke-width="2"/>
       </svg>
       <div class="logo-text">
-        <span class="logo-title">AiTM Detector</span>
-        <span class="logo-subtitle">PCAP Phishing Analysis</span>
+        <span class="logo-title">LEAD_ANALYST_LABS</span>
+        <span class="logo-subtitle">Kevin — PCAP Phishing Analysis</span>
       </div>
-    </div>
+    </a>
 
-    <nav class="header-nav">
-      <a href="https://leadanalystlabs.com/" class="header-nav-link">Lead Analyst Labs</a>
-      <a href="https://defanged-ioc-generator.leadanalystlabs.com" class="header-nav-link">IOC Generator</a>
+    <nav class="header-nav" aria-label="Primary site navigation">
+      <a href="https://leadanalystlabs.com/" class="header-nav-link">Home</a>
+      <a href="https://leadanalystlabs.com/blog.html" class="header-nav-link">Blog</a>
+      <a href="https://leadanalystlabs.com/resources.html" class="header-nav-link">Resources</a>
+      <a href="https://kevin.leadanalystlabs.com/" class="header-nav-link active" aria-current="page">Kevin (PCAP Analyzer)</a>
+      <a href="https://defanged-ioc-generator.leadanalystlabs.com/" class="header-nav-link">Defanged IOC Generator</a>
+      <a href="https://www.linkedin.com/" target="_blank" rel="noopener noreferrer" class="header-nav-link">LinkedIn</a>
     </nav>
 
     <button class="theme-toggle" data-theme-toggle aria-label="Switch to light mode">
@@ -45,9 +49,8 @@
     <div class="upload-card">
       <h1 class="page-title">Analyze PCAP for AiTM Phishing</h1>
       <p class="page-description">
-        Upload a packet capture file to detect Adversary-in-the-Middle phishing indicators.
-        The engine analyzes DNS queries, TLS SNI values, HTTP redirect chains, credential
-        submission patterns, and flow behavior to identify AiTM proxy activity.
+        Upload a packet capture file to detect Adversary-in-the-Middle phishing indicators, RMM brand impersonation, and public cloud-bucket abuse.
+        Packet frames are parsed locally in your browser via Web Worker, sending only deduplicated domain and flow metadata for edge triage.
       </p>
 
       <div id="dropzone" class="dropzone">
@@ -56,13 +59,22 @@
           <path d="M8 32 V40 C8 42 10 44 12 44 H36 C38 44 40 42 40 40 V32" stroke-linecap="round"/>
         </svg>
         <p class="dropzone-text">Drop PCAP file here or click to browse</p>
-        <p class="dropzone-subtext">Supports .pcap and .pcapng — max 25MB</p>
-        <input type="file" id="file-input" accept=".pcap,.pcapng" hidden>
+        <p class="dropzone-subtext">Supports .pcap and .pcapng — parsed locally up to 250MB</p>
+        <input type="file" id="file-input" accept=".pcap,.pcapng,.cap" hidden>
       </div>
 
-      <!-- Turnstile Widget Integration -->
+      <!-- Turnstile Managed Widget Integration -->
       <div class="turnstile-container" style="margin: 20px 0; display: flex; justify-content: center;">
-        <div class="cf-turnstile" data-sitekey="0x4AAAAAAErni5XSMmj-3Lyq"></div>
+        <div
+          id="turnstile-widget"
+          class="cf-turnstile"
+          data-sitekey="0x4AAAAAAErni5XSMmj-3Lyq"
+          data-theme="auto"
+          data-action="pcap_analyze"
+          data-callback="onTurnstileSuccess"
+          data-expired-callback="onTurnstileExpired"
+          data-error-callback="onTurnstileError">
+        </div>
       </div>
 
       <div class="upload-actions">
@@ -221,7 +233,7 @@
 <footer class="app-footer">
   <p>AiTM PCAP Detector — Metadata-based detection. See <a href="#" id="limitations-link">limitations</a>.</p>
   <div id="limitations-popup" class="limitations-popup hidden">
-    <p>This tool performs metadata-based detection from PCAP files. It cannot inspect encrypted TLS payloads, see actual credentials, or confirm session token theft. SNI-based detection does not work with TLS 1.3 ECH. Results should be corroborated with other security tools.</p>
+    <p>This tool performs metadata-based detection from PCAP files inside a local browser Web Worker. It cannot inspect encrypted TLS payloads, see actual credentials, or confirm session token theft. SNI-based detection does not work with TLS 1.3 ECH. Results should be corroborated with other security tools.</p>
   </div>
 </footer>
 
