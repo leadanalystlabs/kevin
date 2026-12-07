@@ -89,12 +89,17 @@
 
     <!-- Summary Bar -->
     <div class="summary-bar">
-      <div class="summary-header">
+      <div class="summary-header" style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;">
         <div>
           <h2 class="section-title">Threat Hunt Results</h2>
           <span id="filename-display" class="filename-display"></span>
         </div>
-        <button id="new-analysis-btn" class="btn btn-ghost">New Analysis</button>
+        <div class="report-export-actions" style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
+          <button id="copy-report-btn" class="btn btn-secondary" type="button">Copy Report</button>
+          <button id="download-md-btn" class="btn btn-secondary" type="button">Download .MD</button>
+          <button id="download-json-btn" class="btn btn-secondary" type="button">Download .JSON</button>
+          <button id="new-analysis-btn" class="btn btn-ghost" type="button">New Analysis</button>
+        </div>
       </div>
 
       <div class="summary-grid">
