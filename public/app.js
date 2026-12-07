@@ -1,6 +1,5 @@
 /**
- * Kevin — AiTM, RMM & Cloud-Bucket PCAP Detector Frontend
- * Configured for Cloudflare Turnstile Managed Mode + Report Copy/Download Export
+ * Kevin — Behavioral PCAP Threat Hunter, NetFlow Visualizer & AiTM Triage Frontend
  */
 (function () {
   'use strict';
@@ -17,6 +16,8 @@
   var currentResult = null;
   var turnstileToken = '';
   var pendingFile = null;
+  var netflowFilter = 'all';
+  var renderedEdges = [];
 
   // ===== Turnstile Managed Callbacks =====
   window.onTurnstileSuccess = function (token) {
@@ -56,6 +57,8 @@
   var uploadStatus = document.getElementById('upload-status');
   var limitationsLink = document.getElementById('limitations-link');
   var limitationsPopup = document.getElementById('limitations-popup');
+  var netflowCanvas = document.getElementById('netflow-canvas');
+  var netflowTooltip = document.getElementById('netflow-tooltip');
 
   // ===== Theme Toggle =====
   var themeToggle = document.querySelector('[data-theme-toggle]');
@@ -71,6 +74,7 @@
       themeToggle.innerHTML = theme === 'dark'
         ? '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>'
         : '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+      if (currentResult) renderNetFlow(currentResult.netflows || []);
     });
   }
 
@@ -84,7 +88,31 @@
       tab.classList.add('active');
       var content = document.getElementById('tab-' + target);
       if (content) content.classList.add('active');
+
+      // Re-measure canvas dimensions once NetFlow tab becomes visible
+      if (target === 'netflow' && currentResult) {
+        requestAnimationFrame(function () {
+          renderNetFlow(currentResult.netflows || []);
+        });
+      }
     });
+  });
+
+  // ===== NetFlow Filter Controls & Resize Listener =====
+  document.querySelectorAll('.netflow-filter').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      document.querySelectorAll('.netflow-filter').forEach(function (b) { b.classList.remove('active'); });
+      btn.classList.add('active');
+      netflowFilter = btn.getAttribute('data-nf-filter') || 'all';
+      if (currentResult) renderNetFlow(currentResult.netflows || []);
+    });
+  });
+
+  window.addEventListener('resize', function () {
+    var tabEl = document.getElementById('tab-netflow');
+    if (currentResult && tabEl && tabEl.classList.contains('active')) {
+      renderNetFlow(currentResult.netflows || []);
+    }
   });
 
   // ===== Copy & Download Report Handlers =====
@@ -324,6 +352,13 @@
       .replace(/'/g, '&#39;');
   }
 
+  function formatBytes(bytes) {
+    var b = Number(bytes) || 0;
+    if (b >= 1048576) return (b / 1048576).toFixed(2) + ' MB';
+    if (b >= 1024) return (b / 1024).toFixed(1) + ' KB';
+    return b + ' B';
+  }
+
   function resetTurnstile() {
     turnstileToken = '';
     if (window.turnstile) {
@@ -481,6 +516,7 @@
     document.getElementById('domains-info').textContent = s.dnsQueriesCount + ' DNS queries';
 
     renderFindings(result.findings || []);
+    renderNetFlow(result.netflows || []);
     renderDomains(result.domains || []);
     renderTLS(result.tlsSessions || []);
     renderHTTP(result.httpFlows || []);
@@ -488,6 +524,260 @@
     renderIOC(result.iocMetadata || {});
 
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  // ===== Render NetFlow Topology Graph & Volume Bars =====
+  function renderNetFlow(allFlows) {
+    var barsContainer = document.getElementById('netflow-bars');
+    if (!netflowCanvas || !barsContainer) return;
+
+    var flows = allFlows.slice();
+    if (netflowFilter === 'suspicious') {
+      flows = flows.filter(function (f) { return f.risk === 'critical' || f.risk === 'high'; });
+    } else if (netflowFilter === 'top-bytes') {
+      flows = flows
+        .slice()
+        .sort(function (a, b) { return (b.bytesOut + b.bytesIn) - (a.bytesOut + a.bytesIn); })
+        .slice(0, 12);
+    } else {
+      flows = flows.slice(0, 24);
+    }
+
+    var dpr = window.devicePixelRatio || 1;
+    var rect = netflowCanvas.getBoundingClientRect();
+    var width = Math.max(rect.width || 860, 320);
+    var height = Math.max(440, flows.length * 24 + 80);
+
+    netflowCanvas.style.height = height + 'px';
+    netflowCanvas.width = Math.floor(width * dpr);
+    netflowCanvas.height = Math.floor(height * dpr);
+
+    var ctx = netflowCanvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    renderedEdges = [];
+
+    if (!flows.length) {
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '13px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('No flows match the active NetFlow filter.', width / 2, height / 2);
+      barsContainer.innerHTML = '<p style="color:#94a3b8;font-size:0.85rem;">No flow volume data for this filter.</p>';
+      return;
+    }
+
+    // Collect distinct internal client nodes (left) and external destinations (right)
+    var clientSet = [];
+    var destMap = new Map();
+
+    flows.forEach(function (f) {
+      if (clientSet.indexOf(f.clientIP) === -1) clientSet.push(f.clientIP);
+      var destLabel = f.domain ? f.domain : (f.serverIP + ':' + f.serverPort);
+      var existing = destMap.get(destLabel);
+      if (!existing) {
+        destMap.set(destLabel, {
+          label: destLabel,
+          sub: f.domain ? (f.serverIP + ':' + f.serverPort) : (f.proto + '/' + f.serverPort),
+          risk: f.risk,
+          totalBytes: f.bytesOut + f.bytesIn
+        });
+      } else {
+        existing.totalBytes += f.bytesOut + f.bytesIn;
+        if (f.risk === 'critical' || (f.risk === 'high' && existing.risk !== 'critical')) {
+          existing.risk = f.risk;
+        }
+      }
+    });
+
+    var destList = Array.from(destMap.values());
+    var leftX = Math.min(180, width * 0.22);
+    var rightX = Math.max(width - 260, width * 0.65);
+
+    var riskColors = {
+      critical: '#ef4444',
+      high: '#f59e0b',
+      neutral: '#64748b',
+      benign: '#10b981'
+    };
+
+    // Column Headers
+    ctx.fillStyle = '#64748b';
+    ctx.font = '600 11px "JetBrains Mono", monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText('INTERNAL ENDPOINTS (' + clientSet.length + ')', 18, 24);
+    ctx.fillText('EXTERNAL DESTINATIONS (' + destList.length + ')', rightX - 10, 24);
+
+    var clientCoords = new Map();
+    clientSet.forEach(function (ip, idx) {
+      var y = 55 + ((height - 90) * (idx + 0.5)) / clientSet.length;
+      clientCoords.set(ip, { x: leftX, y: y, ip: ip });
+    });
+
+    var destCoords = new Map();
+    destList.forEach(function (d, idx) {
+      var y = 55 + ((height - 90) * (idx + 0.5)) / destList.length;
+      destCoords.set(d.label, { x: rightX, y: y, meta: d });
+    });
+
+    var maxFlowBytes = flows.reduce(function (m, f) {
+      return Math.max(m, (f.bytesOut + f.bytesIn) || 1);
+    }, 1);
+
+    // Draw Bezier Flow Edges
+    flows.forEach(function (f) {
+      var src = clientCoords.get(f.clientIP);
+      var destLabel = f.domain ? f.domain : (f.serverIP + ':' + f.serverPort);
+      var dst = destCoords.get(destLabel);
+      if (!src || !dst) return;
+
+      var totalB = (f.bytesOut + f.bytesIn) || 1;
+      var lineWidth = Math.max(1.5, Math.min(7.5, 1.5 + (Math.log10(totalB + 1) / Math.log10(maxFlowBytes + 1)) * 6));
+      var color = riskColors[f.risk] || riskColors.neutral;
+
+      var cp1x = src.x + (dst.x - src.x) * 0.45;
+      var cp2x = src.x + (dst.x - src.x) * 0.55;
+
+      ctx.beginPath();
+      ctx.moveTo(src.x, src.y);
+      ctx.bezierCurveTo(cp1x, src.y, cp2x, dst.y, dst.x, dst.y);
+      ctx.strokeStyle = color;
+      ctx.globalAlpha = f.risk === 'critical' || f.risk === 'high' ? 0.9 : 0.45;
+      ctx.lineWidth = lineWidth;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+
+      renderedEdges.push({
+        x1: src.x,
+        y1: src.y,
+        x2: dst.x,
+        y2: dst.y,
+        flow: f
+      });
+    });
+
+    // Draw Client Nodes
+    clientCoords.forEach(function (pt) {
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#0f172a';
+      ctx.stroke();
+
+      ctx.fillStyle = '#e2e8f0';
+      ctx.font = '12px "JetBrains Mono", monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText(pt.ip, pt.x - 14, pt.y + 4);
+    });
+
+    // Draw Destination Nodes
+    destCoords.forEach(function (pt) {
+      var color = riskColors[pt.meta.risk] || riskColors.neutral;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 6.5, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#0f172a';
+      ctx.stroke();
+
+      var label = pt.meta.label.length > 34 ? pt.meta.label.slice(0, 31) + '...' : pt.meta.label;
+      ctx.fillStyle = pt.meta.risk === 'critical' ? '#fca5a5' : (pt.meta.risk === 'high' ? '#fcd34d' : '#cbd5e1');
+      ctx.font = '11.5px "JetBrains Mono", monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText(label, pt.x + 12, pt.y + 4);
+    });
+
+    // Render Byte Asymmetry Bars Below Canvas
+    var topVolumeFlows = flows
+      .slice()
+      .sort(function (a, b) { return (b.bytesOut + b.bytesIn) - (a.bytesOut + a.bytesIn); })
+      .slice(0, 10);
+
+    var maxBarBytes = topVolumeFlows.reduce(function (m, f) {
+      return Math.max(m, (f.bytesOut + f.bytesIn) || 1);
+    }, 1);
+
+    barsContainer.innerHTML = topVolumeFlows.map(function (f) {
+      var total = (f.bytesOut + f.bytesIn) || 1;
+      var outPct = Math.max(2, Math.round((f.bytesOut / maxBarBytes) * 100));
+      var inPct = Math.max(2, Math.round((f.bytesIn / maxBarBytes) * 100));
+      var target = f.domain ? (f.domain + ':' + f.serverPort) : (f.serverIP + ':' + f.serverPort);
+      var badgeColor = riskColors[f.risk] || riskColors.neutral;
+      var beaconTag = f.beaconScore >= 65
+        ? ' · Beacon ~' + f.avgIntervalSec + 's (±' + f.jitterPct + '% jitter)'
+        : '';
+
+      return '<div style="background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(148, 163, 184, 0.14); border-radius: 8px; padding: 8px 12px; font-family: \'JetBrains Mono\', monospace; font-size: 0.78rem;">' +
+        '<div style="display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; margin-bottom: 6px;">' +
+          '<span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:' + badgeColor + ';margin-right:6px;"></span>' +
+          '<strong>' + escapeHtml(f.clientIP) + '</strong> &rarr; <code>' + escapeHtml(target) + '</code> (' + escapeHtml(f.proto) + ')' + escapeHtml(beaconTag) + '</span>' +
+          '<span style="color: #94a3b8;">Out: ' + formatBytes(f.bytesOut) + ' · In: ' + formatBytes(f.bytesIn) + ' · ' + f.packets + ' pkts</span>' +
+        '</div>' +
+        '<div style="display: flex; flex-direction: column; gap: 3px;">' +
+          '<div style="height: 5px; width: ' + outPct + '%; background: #f97316; border-radius: 3px;" title="Outbound Upload"></div>' +
+          '<div style="height: 5px; width: ' + inPct + '%; background: #38bdf8; border-radius: 3px;" title="Inbound Download"></div>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+  }
+
+  // Hover Tooltip Hit-Testing on NetFlow Canvas
+  if (netflowCanvas && netflowTooltip) {
+    netflowCanvas.addEventListener('mousemove', function (e) {
+      if (!renderedEdges.length) return;
+      var rect = netflowCanvas.getBoundingClientRect();
+      var mx = e.clientX - rect.left;
+      var my = e.clientY - rect.top;
+
+      var best = null;
+      var bestDist = 14;
+
+      for (var i = 0; i < renderedEdges.length; i++) {
+        var edge = renderedEdges[i];
+        // Sample 12 points along the Bezier curve for accurate hover detection
+        var cp1x = edge.x1 + (edge.x2 - edge.x1) * 0.45;
+        var cp2x = edge.x1 + (edge.x2 - edge.x1) * 0.55;
+        for (var s = 0; s <= 12; s++) {
+          var t = s / 12;
+          var mt = 1 - t;
+          var bx = mt * mt * mt * edge.x1 + 3 * mt * mt * t * cp1x + 3 * mt * t * t * cp2x + t * t * t * edge.x2;
+          var by = mt * mt * mt * edge.y1 + 3 * mt * mt * t * edge.y1 + 3 * mt * t * t * edge.y2 + t * t * t * edge.y2;
+          var dist = Math.hypot(mx - bx, my - by);
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = edge.flow;
+          }
+        }
+      }
+
+      if (!best) {
+        netflowTooltip.classList.add('hidden');
+        return;
+      }
+
+      var hostStr = best.domain ? (best.domain + ' (' + best.serverIP + ')') : best.serverIP;
+      var beaconHtml = best.beaconScore >= 65
+        ? '<div style="color:#fca5a5;margin-top:4px;">Beacon: ~' + escapeHtml(best.avgIntervalSec) + 's (±' + escapeHtml(best.jitterPct) + '% jitter)</div>'
+        : '';
+
+      netflowTooltip.innerHTML =
+        '<div style="font-weight:700;color:#38bdf8;margin-bottom:4px;">' + escapeHtml(best.clientIP) + ' &rarr; ' + escapeHtml(hostStr) + ':' + escapeHtml(best.serverPort) + '</div>' +
+        '<div>Proto: ' + escapeHtml(best.proto) + ' · Risk: <strong>' + escapeHtml(best.risk.toUpperCase()) + '</strong></div>' +
+        '<div>Packets: ' + escapeHtml(best.packets) + ' · Duration: ' + escapeHtml(best.durationSec) + 's</div>' +
+        '<div>Upload: ' + escapeHtml(formatBytes(best.bytesOut)) + ' · Download: ' + escapeHtml(formatBytes(best.bytesIn)) + '</div>' +
+        beaconHtml;
+
+      netflowTooltip.style.left = Math.min(mx + 14, rect.width - 330) + 'px';
+      netflowTooltip.style.top = Math.max(10, my - 20) + 'px';
+      netflowTooltip.classList.remove('hidden');
+    });
+
+    netflowCanvas.addEventListener('mouseleave', function () {
+      netflowTooltip.classList.add('hidden');
+    });
   }
 
   // ===== Render Findings =====
