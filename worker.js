@@ -1,12 +1,12 @@
 /**
- * Kevin — Edge-Native AiTM, RMM & Cloud-Bucket PCAP Threat Analyzer
+ * Kevin — Behavioral Network Threat Hunting & AiTM/C2 PCAP Analyzer
  * Hardened for Cloudflare Workers Free Tier (<10ms CPU, 128MB RAM)
  */
 
-const MAX_BYTES = 10 * 1024 * 1024; // 10 MB Free-Tier raw PCAP ceiling
-const MAX_JSON_BYTES = 2 * 1024 * 1024; // 2 MB ceiling for pre-parsed client Web Worker JSON
+const MAX_BYTES = 10 * 1024 * 1024;
+const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_FRAMES_TO_PARSE = 4000;
-const CPU_TIME_LIMIT_MS = 8; // 8 ms internal cutoff before Cloudflare hard 10ms termination
+const CPU_TIME_LIMIT_MS = 8;
 const TIME_CHECK_INTERVAL = 32;
 
 const MAX_UNIQUE_DOMAINS = 2000;
@@ -117,12 +117,13 @@ const GLOBAL_BENIGN_ROOTS = [
   'cloudfront.net', 'github.com', 'github.io', 'githubusercontent.com',
   'hcaptcha.com', 'msn.com', 'bing.com', 'windowsupdate.com', 'msedge.net',
   'akadns.net', 'akamaized.net', 'akahost.net', 'edgesuite.net',
-  'jquery.com', 'bootstrapcdn.com', 'apple.com', 'icloud.com'
+  'jquery.com', 'bootstrapcdn.com', 'apple.com', 'icloud.com',
+  'ntp.org', 'ubuntu.com', 'debian.org', 'redhat.com'
 ];
 
 const MULTI_PART_TLDS = new Set([
   'com.vu', 'com.au', 'co.uk', 'com.br', 'com.co', 'co.nz',
-  'com.mx', 'com.za', 'com.sg', 'com.tr', 'org.uk', 'net.au'
+  'com.mx', 'co.za', 'com.sg', 'com.tr', 'org.uk', 'net.au'
 ]);
 
 const ANOMALOUS_TLDS = new Set(['vu', 'com.vu', 'ru', 'top', 'xyz']);
@@ -149,6 +150,7 @@ const COS_BUCKET_DIGIT_REGEX = /[0-9]{4,}/;
 const TTP_CORROBORATION_TAGS = {
   'masquerading-idp': ['phish', 'phishing', 'credential', 'o365', 'okta', 'aitm', 'evilginx', 'adversary-in-the-middle'],
   'masquerading-rmm': ['rat', 'remote', 'remoteaccess', 'screenconnect', 'anydesk', 'teamviewer', 'connectwise', 'rmm', 'kaseya'],
+  'c2-beacon': ['c2', 'cobalt', 'sliver', 'mythic', 'havoc', 'brute-ratel', 'beacon', 'rat', 'trojan', 'loader'],
   'staging-infra': ['loader', 'dropper', 'downloader', 'stager', 'malware', 'phish'],
   'unclassified': []
 };
@@ -192,10 +194,6 @@ function decomposeDomain(domain) {
   };
 }
 
-/**
- * O(1) label-walking lookup against a Set of domain suffixes.
- * Enforces strict dot boundaries so 'login-microsoft.com' is NEVER whitelisted.
- */
 function hasSuffixInSet(cleanDomain, suffixSet) {
   if (!cleanDomain) return false;
   if (suffixSet.has(cleanDomain)) return true;
@@ -222,11 +220,6 @@ function isDomainBenign(domain) {
   return hasSuffixInSet(clean, BENIGN_SUFFIX_SET);
 }
 
-/**
- * Token-boundary brand impersonation check.
- * Splits subdomain and SLD on '.' and '-' so 'okta' never false-positives on 'dakota.com',
- * while accurately flagging 'okta-verify.top' and 'cloud.screenconnect.com.vu'.
- */
 function evaluateComboSquat(domain, alreadyKnownBenign) {
   const clean = normalizeDomain(domain);
   if (!clean) return null;
@@ -441,7 +434,6 @@ function extractPackets(bytes, startTime) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const magic = view.getUint32(0, false);
 
-  // Classic libpcap (.pcap)
   if (
     magic === 0xa1b2c3d4 ||
     magic === 0xd4c3b2a1 ||
@@ -449,6 +441,7 @@ function extractPackets(bytes, startTime) {
     magic === 0x4d3cb2a1
   ) {
     const littleEndian = magic === 0xd4c3b2a1 || magic === 0x4d3cb2a1;
+    const isNano = magic === 0xa1b23c4d || magic === 0x4d3cb2a1;
     linkType = view.getUint32(20, littleEndian);
     let offset = 24;
     let sinceCheck = 0;
@@ -462,13 +455,16 @@ function extractPackets(bytes, startTime) {
         }
       }
 
+      const tsSecInt = view.getUint32(offset, littleEndian);
+      const tsSubSec = view.getUint32(offset + 4, littleEndian);
       const capLen = view.getUint32(offset + 8, littleEndian);
       offset += 16;
       if (capLen === 0 || capLen > 65535 || offset + capLen > bytes.byteLength) break;
 
       totalPackets++;
       if (frames.length < MAX_FRAMES_TO_PARSE) {
-        frames.push({ data: bytes.subarray(offset, offset + capLen), linkType });
+        const tsSec = tsSecInt + tsSubSec / (isNano ? 1e9 : 1e6);
+        frames.push({ data: bytes.subarray(offset, offset + capLen), linkType, tsSec });
       } else {
         truncated = true;
         break;
@@ -478,7 +474,6 @@ function extractPackets(bytes, startTime) {
     return { valid: true, linkType, frames, totalPackets, truncated };
   }
 
-  // PCAP Next Generation (.pcapng)
   if (magic === 0x0a0d0d0a) {
     let offset = 0;
     let littleEndian = true;
@@ -511,13 +506,16 @@ function extractPackets(bytes, startTime) {
         linkType = ifaceLinkTypes[1] ?? lt;
       } else if (blockType === 0x00000006 && blockLen >= 32) {
         const ifaceId = view.getUint32(offset + 8, littleEndian);
+        const tsHigh = view.getUint32(offset + 12, littleEndian);
+        const tsLow = view.getUint32(offset + 16, littleEndian);
         const capLen = view.getUint32(offset + 20, littleEndian);
         const pktStart = offset + 28;
         if (capLen > 0 && pktStart + capLen <= offset + blockLen - 4) {
           totalPackets++;
           if (frames.length < MAX_FRAMES_TO_PARSE) {
             const pktLink = ifaceLinkTypes[ifaceId + 1] ?? linkType;
-            frames.push({ data: bytes.subarray(pktStart, pktStart + capLen), linkType: pktLink });
+            const tsSec = (tsHigh * 4294967296 + tsLow) * 1e-6;
+            frames.push({ data: bytes.subarray(pktStart, pktStart + capLen), linkType: pktLink, tsSec });
           } else {
             truncated = true;
             break;
@@ -529,7 +527,7 @@ function extractPackets(bytes, startTime) {
         if (capLen > 0 && pktStart + capLen <= offset + blockLen - 4) {
           totalPackets++;
           if (frames.length < MAX_FRAMES_TO_PARSE) {
-            frames.push({ data: bytes.subarray(pktStart, pktStart + capLen), linkType });
+            frames.push({ data: bytes.subarray(pktStart, pktStart + capLen), linkType, tsSec: 0 });
           } else {
             truncated = true;
             break;
@@ -814,12 +812,13 @@ function extractTelemetryFromBytes(bytes) {
     parsedBy: 'worker',
     dnsEntries,
     tlsRecords,
-    httpRecords
+    httpRecords,
+    flowBehaviors: []
   };
 }
 
 // ---------------------------------------------------------------------------
-// UNIFIED SCORING, CORRELATION & TRIAGE ENGINE
+// BEHAVIORAL THREAT HUNTING + CORRELATION + ENRICHMENT ENGINE
 // ---------------------------------------------------------------------------
 
 async function scoreAndEnrichTelemetry(telemetry, filename, env) {
@@ -863,6 +862,112 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
     });
   }
 
+  // 1. Behavioral Network Hunting (Active Countermeasures Methodology: Beacons, Long Flows, Exfil, SNI-less TLS)
+  const enrichmentCandidates = [];
+  const flowBehaviors = Array.isArray(telemetry.flowBehaviors) ? telemetry.flowBehaviors.slice(0, 400) : [];
+
+  for (const fb of flowBehaviors) {
+    const hostLabel = normalizeDomain(fb.domain) || String(fb.serverIP || '');
+    if (!hostLabel) continue;
+    const isBenign = fb.domain ? isDomainBenign(fb.domain) : false;
+
+    if (!hostSignals.has(hostLabel)) hostSignals.set(hostLabel, new Set());
+
+    // A. Periodic C2 Beaconing (Low-jitter regular check-in interval)
+    if (!isBenign && Number(fb.beaconScore) >= 65 && Number(fb.beaconCount) >= 4) {
+      const score = Number(fb.beaconScore);
+      const isHighConfidence = score >= 80;
+      threatScore += isHighConfidence ? 40 : 25;
+      hostSignals.get(hostLabel).add('c2-beacon');
+      redirectChains.push(`${fb.clientIP} -> ${hostLabel}:${fb.serverPort} periodic beacon (~${fb.avgIntervalSec}s, jitter ${fb.jitterPct}%)`);
+
+      findings.push({
+        title: `Behavioral Hunt: Periodic C2 Beaconing Detected (${fb.avgIntervalSec}s Interval)`,
+        description: `Endpoint ${fb.clientIP} exhibited ${fb.beaconCount} periodic check-ins to '${hostLabel}:${fb.serverPort}' with ${fb.jitterPct}% timing jitter (Coefficient of Variation), matching automated C2 heartbeat behavior.`,
+        severity: isHighConfidence ? 'critical' : 'high',
+        evidence: [
+          { field: 'Beacon Destination', value: `${hostLabel}:${fb.serverPort}`, context: `${fb.proto} · ${fb.beaconCount} check-ins` },
+          { field: 'Timing Regularity', value: `Every ~${fb.avgIntervalSec}s (±${fb.jitterPct}% jitter)`, context: `Beacon Score: ${score}/100` }
+        ],
+        mitigation: 'Isolate endpoint and inspect the process holding an open socket to this destination for C2 implants (Cobalt Strike, Sliver, Mythic, or custom RAT).'
+      });
+
+      iocMatches.push({
+        severity: isHighConfidence ? 'critical' : 'high',
+        value: `${hostLabel}:${fb.serverPort}`,
+        type: `C2 Beacon (~${fb.avgIntervalSec}s)`
+      });
+
+      if (fb.domain && !/^\d+\.\d+\.\d+\.\d+$/.test(fb.domain)) {
+        enrichmentCandidates.push({
+          domain: fb.domain,
+          suspectedTTP: 'c2-beacon',
+          riskScore: score,
+          priority: 1
+        });
+      }
+    }
+
+    // B. Long-Lived Persistent Connection (Reverse Shell / RMM / Interactive C2 Tunnel)
+    if (!isBenign && Number(fb.durationSec) >= 300 && Number(fb.packets) >= 40) {
+      threatScore += 25;
+      hostSignals.get(hostLabel).add('long-connection');
+      findings.push({
+        title: `Behavioral Hunt: Long-Lived Persistent Session (${Math.round(fb.durationSec)}s)`,
+        description: `Host ${fb.clientIP} maintained an active session with '${hostLabel}:${fb.serverPort}' for ${fb.durationSec}s across ${fb.packets} packets, characteristic of an interactive C2 tunnel or unauthorized RMM session.`,
+        severity: 'high',
+        evidence: [
+          { field: 'Persistent Flow', value: `${fb.clientIP} -> ${hostLabel}:${fb.serverPort}`, context: `Duration: ${fb.durationSec}s` },
+          { field: 'Volume', value: `${fb.packets} packets (${fb.bytesOut}B out / ${fb.bytesIn}B in)`, context: 'Sustained Session' }
+        ],
+        mitigation: 'Verify whether an approved remote-support session was active; otherwise terminate socket and collect memory/process telemetry.'
+      });
+      iocMatches.push({
+        severity: 'high',
+        value: `${hostLabel}:${fb.serverPort}`,
+        type: `Long Connection (${Math.round(fb.durationSec)}s)`
+      });
+    }
+
+    // C. Direct-to-IP / SNI-Less HTTPS Evasion (Bypassing DNS & Domain Reputation)
+    if (!fb.domain && !fb.hasSni && (Number(fb.serverPort) === 443 || Number(fb.serverPort) === 8443) && Number(fb.packets) >= 8) {
+      threatScore += 20;
+      hostSignals.get(hostLabel).add('direct-ip-tls');
+      findings.push({
+        title: 'Behavioral Hunt: Direct-to-IP TLS Session Without SNI (MITRE T1071.001)',
+        description: `Client ${fb.clientIP} established encrypted TLS traffic directly to IP ${fb.serverIP}:${fb.serverPort} without a DNS lookup or TLS Server Name Indication (SNI), a common C2 evasion technique.`,
+        severity: 'high',
+        evidence: [
+          { field: 'Target Socket', value: `${fb.serverIP}:${fb.serverPort}`, context: 'No DNS / No TLS SNI' },
+          { field: 'Flow Volume', value: `${fb.packets} packets (${fb.bytesOut}B out / ${fb.bytesIn}B in)`, context: 'Direct IP Egress' }
+        ],
+        mitigation: 'Inspect endpoint process initiating raw IP TLS connections and block unapproved direct-IP egress at perimeter firewall.'
+      });
+      iocMatches.push({
+        severity: 'high',
+        value: `${fb.serverIP}:${fb.serverPort}`,
+        type: 'SNI-Less Direct-IP TLS'
+      });
+    }
+
+    // D. Asymmetric Outbound Data Staging / Exfiltration
+    if (!isBenign && Number(fb.bytesOut) >= 500000 && Number(fb.bytesOut) > Number(fb.bytesIn) * 4) {
+      threatScore += 25;
+      hostSignals.get(hostLabel).add('exfiltration-asymmetry');
+      findings.push({
+        title: 'Behavioral Hunt: Asymmetric Outbound Data Transfer (Potential Exfiltration)',
+        description: `Endpoint ${fb.clientIP} transmitted ${(fb.bytesOut / 1024).toFixed(1)} KB outbound to '${hostLabel}' vs ${(fb.bytesIn / 1024).toFixed(1)} KB inbound (>4:1 upload asymmetry).`,
+        severity: 'high',
+        evidence: [
+          { field: 'Destination', value: hostLabel, context: `${fb.proto}:${fb.serverPort}` },
+          { field: 'Byte Ratio', value: `${(fb.bytesOut / 1024).toFixed(1)} KB Out / ${(fb.bytesIn / 1024).toFixed(1)} KB In`, context: 'Upload-Heavy Flow' }
+        ],
+        mitigation: 'Review proxy/DLP logs and endpoint file-access telemetry for archived data staged prior to transfer.'
+      });
+    }
+  }
+
+  // 2. Evaluate TLS Sessions
   const seenSni = new Set();
   for (const tls of (telemetry.tlsRecords || []).slice(0, 400)) {
     const { clean: sni, squat, cosAbuse } = evalHost(tls.sni);
@@ -885,7 +990,7 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
         serverPort: Number(tls.serverPort) || 443,
         tlsVersion: 'TLSv1.3',
         alpn: 'h2',
-        isSuspicious: Boolean(squat || cosAbuse)
+        isSuspicious: Boolean(squat || cosAbuse || hostSignals.get(sni)?.has('c2-beacon'))
       });
     }
 
@@ -897,6 +1002,7 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
     }
   }
 
+  // 3. Evaluate HTTP Flows
   for (const req of (telemetry.httpRecords || []).slice(0, 400)) {
     const method = String(req.method || 'GET').toUpperCase().slice(0, 10);
     const path = String(req.path || '/').slice(0, 200);
@@ -935,7 +1041,7 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
       threatScore += 25;
       findings.push({
         title: 'Reverse-Proxy Relay Path Artifact (AiTM Tooling Signature)',
-        description: `Request '${method} ${host}${path}' matches the randomized asset-loader pattern used by AiTM reverse-proxy phishing kits (e.g. Evilginx-style toolkits).`,
+        description: `Request '${method} ${host}${path}' matches the randomized asset-loader pattern used by AiTM reverse-proxy phishing kits.`,
         severity: 'high',
         evidence: [{ field: 'URI Path', value: path, context: 'Reverse-Proxy Relay Artifact' }],
         mitigation: 'Investigate destination host further and corroborate with sandbox intelligence.'
@@ -965,12 +1071,28 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
     }
   }
 
-  const enrichmentCandidates = [];
+  // 4. Evaluate Deduplicated Domains (Masquerading, Cloud Buckets, Fast-Flux Low TTL)
   const unclassifiedCandidates = [];
 
   for (const [dom, info] of domainMap.entries()) {
     const { benign, squat, cosAbuse } = evalHost(dom);
     if (!hostSignals.has(dom)) hostSignals.set(dom, new Set());
+
+    // Low-TTL Fast-Flux / Dynamic C2 DNS Behavior
+    if (!benign && info.ttl !== null && info.ttl <= 60 && info.queries >= 5) {
+      threatScore += 15;
+      hostSignals.get(dom).add('low-ttl-dns');
+      findings.push({
+        title: `Behavioral Hunt: Low-TTL Fast-Flux DNS Behavior (${info.ttl}s TTL)`,
+        description: `Unverified domain '${dom}' returned a ${info.ttl}s TTL across ${info.queries} queries, a common technique for rapidly rotating C2/phishing infrastructure.`,
+        severity: 'medium',
+        evidence: [
+          { field: 'Domain', value: dom, context: `TTL: ${info.ttl}s · ${info.queries} queries` },
+          { field: 'Resolved IPs', value: info.ips.join(', ') || 'CNAME/Query', context: 'Rapid DNS Rotation' }
+        ],
+        mitigation: 'Monitor passive DNS history for IP churn and correlate with outbound connection timing.'
+      });
+    }
 
     if (cosAbuse) {
       foundCosAbuse = true;
@@ -978,13 +1100,13 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
       threatScore += cosAbuse.riskScore;
       findings.push({
         title: 'Cloud Object Storage (COS) Phishing Staging Abuse',
-        description: `Observed high-entropy numeric bucket '${dom}' on ${cosAbuse.provider}, matching second-stage phishing script staging infrastructure.`,
+        description: `Observed high-entropy numeric bucket '${dom}' on ${cosAbuse.provider}, matching second-stage payload/phishing staging infrastructure.`,
         severity: 'critical',
         evidence: [
           { field: 'Storage Bucket', value: cosAbuse.bucket, context: 'High-Entropy Numeric Bucket' },
           { field: 'Hosting Service', value: cosAbuse.provider, context: 'Abused Public Cloud Storage' }
         ],
-        mitigation: 'Block bucket FQDN at web proxy and inspect endpoints that fetched scripts from it.'
+        mitigation: 'Block bucket FQDN at web proxy and inspect endpoints that downloaded payloads from it.'
       });
       iocMatches.push({ severity: 'critical', value: dom, type: 'Cloud Bucket Abuse' });
       enrichmentCandidates.push({ domain: dom, suspectedTTP: 'staging-infra', riskScore: cosAbuse.riskScore, priority: 2 });
@@ -999,10 +1121,10 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
         description: `Domain '${dom}' impersonates ${squat.brand} infrastructure (${squat.canonical}) with ${squat.confidence} confidence (TLD: .${squat.tld}).`,
         severity: squat.confidence === 'HIGH' ? 'critical' : 'high',
         evidence: [
-          { field: 'Observed Host', value: dom, context: `Spoofed Reverse Proxy (.${squat.tld})` },
+          { field: 'Observed Host', value: dom, context: `Spoofed Infrastructure (.${squat.tld})` },
           { field: 'Impersonated Service', value: squat.brand, context: `${squat.category} Infrastructure` }
         ],
-        mitigation: 'Sinkhole domain in recursive DNS resolvers and treat any credential activity toward it as compromised.'
+        mitigation: 'Sinkhole domain in recursive DNS resolvers and treat any credential/RMM activity toward it as compromised.'
       });
       iocMatches.push({
         severity: squat.confidence === 'HIGH' ? 'critical' : 'high',
@@ -1036,12 +1158,19 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
     });
   }
 
+  // 5. Concurrent Threat-Intel Corroboration (Pyramid of Pain Bottom-Tier Confirmation)
   unclassifiedCandidates
     .sort((a, b) => b.queries - a.queries)
     .forEach((c) => enrichmentCandidates.push({ domain: c.domain, suspectedTTP: 'unclassified', riskScore: c.queries, priority: 3 }));
 
+  const seenCandidates = new Set();
   const candidatesToQuery = enrichmentCandidates
     .sort((a, b) => a.priority - b.priority || b.riskScore - a.riskScore)
+    .filter((c) => {
+      if (seenCandidates.has(c.domain)) return false;
+      seenCandidates.add(c.domain);
+      return true;
+    })
     .slice(0, MAX_ENRICHMENT_CANDIDATES);
 
   const corroboratedDomains = [];
@@ -1080,34 +1209,34 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
         threatScore += weight;
         findings.push({
           title: `Corroboration: ${familyLabel !== 'unattributed' ? familyLabel : 'Malicious Activity'} Confirmed for ${candidate.domain}`,
-          description: `${sourceLabel} independently corroborates suspicious activity on '${candidate.domain}' (${result.strength} TTP match)${sampleRef}.`,
+          description: `${sourceLabel} independently corroborates behavioral findings on '${candidate.domain}' (${result.strength} TTP match)${sampleRef}.`,
           severity: 'critical',
           evidence: [{ field: 'Corroborating Source(s)', value: `${sourceLabel}${sampleRef}`, context: `${candidate.suspectedTTP} (${result.strength})` }],
-          mitigation: 'Treat compromise as confirmed; block infrastructure and revoke credentials/sessions.'
+          mitigation: 'Treat compromise as confirmed; isolate host, block infrastructure, and revoke credentials.'
         });
         iocMatches.push({ severity: 'critical', value: candidate.domain, type: 'Threat-Intel Corroboration' });
       }
     });
   }
 
+  // 6. Compound Per-Host Multi-Technique Correlation
   for (const [host, tags] of hostSignals.entries()) {
-    const hasIdentitySignal = tags.has('masquerading') || tags.has('threat-intel-corroborated') || tags.has('staging-infra');
-    const hasBehaviorSignal = tags.has('credential-lure') || tags.has('relay-artifact');
-    if (hasIdentitySignal && hasBehaviorSignal) {
+    if (tags.size >= 2) {
       const tagList = Array.from(tags).join(', ');
       threatScore += 30;
-      redirectChains.push(`${host} exhibited combined TTPs: ${tagList}`);
+      redirectChains.push(`${host} exhibited compound behavioral & TTP signals: ${tagList}`);
       findings.push({
-        title: `Compound AiTM Behavior Chain Confirmed on ${host}`,
-        description: `Host '${host}' independently triggered multiple techniques (${tagList}) — confirming active phishing/relay behavior.`,
+        title: `Compound Threat Chain Confirmed on ${host}`,
+        description: `Host '${host}' triggered multiple independent behavioral/TTP indicators (${tagList}) — high-confidence active intrusion or AiTM/C2 infrastructure.`,
         severity: 'critical',
-        evidence: [{ field: 'Combined TTPs', value: tagList, context: 'Multi-Technique Correlation' }],
-        mitigation: 'Block host immediately, revoke sessions, and audit SSO sign-in logs for affected users.'
+        evidence: [{ field: 'Combined Signals', value: tagList, context: 'Multi-Technique Correlation' }],
+        mitigation: 'Contain communicating endpoints immediately, block host at perimeter, and revoke active sessions.'
       });
-      iocMatches.push({ severity: 'critical', value: host, type: 'Compound TTP Chain' });
+      iocMatches.push({ severity: 'critical', value: host, type: 'Compound Behavior Chain' });
     }
   }
 
+  // 7. Multi-Stage AiTM Session Replay Check
   const accessesIdpAuthCdn = domains.some((d) => hasSuffixInSet(d.domain, IDP_LEGIT_SET));
   const hasUntrustedOrigin = lookalikeDomains.length > 0 || foundCosAbuse || corroboratedDomains.length > 0;
 
@@ -1129,10 +1258,10 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
   if (telemetry.truncated) {
     findings.push({
       title: '[Resource Guard] Analysis Completed within 8ms Budget',
-      description: `Parsed ${telemetry.parsedFrames} frames under strict Cloudflare Worker CPU limits. Upload via the web UI to parse 100MB+ captures locally in your browser.`,
+      description: `Parsed ${telemetry.parsedFrames} frames under strict Cloudflare Worker CPU limits. Upload via the web UI to parse 250MB+ captures locally in your browser.`,
       severity: 'low',
       evidence: [{ field: 'Parsed Frames', value: String(telemetry.parsedFrames), context: 'Resource Safeguard' }],
-      mitigation: 'Use browser Web Worker mode (default in UI) for full-file parsing.'
+      mitigation: 'Use browser Web Worker mode (default in UI) for full-file behavioral analysis.'
     });
   }
 
@@ -1315,7 +1444,7 @@ export default {
       const clientIp = request.headers.get('CF-Connecting-IP') || '';
 
       try {
-        // PATH A: Pre-parsed telemetry JSON from Browser Web Worker (supports 100MB+ local PCAPs)
+        // PATH A: Pre-parsed behavioral & metadata JSON from Browser Web Worker (supports 250MB+ local PCAPs)
         if (contentType.includes('application/json')) {
           if (contentLength > MAX_JSON_BYTES) {
             return jsonResponse({ success: false, error: 'Telemetry payload exceeds 2MB limit.' }, 413, request, env);
@@ -1352,7 +1481,7 @@ export default {
         if (contentType.includes('multipart/form-data')) {
           if (contentLength > MAX_BYTES + 65536) {
             return jsonResponse(
-              { success: false, error: 'File exceeds 10MB Worker limit. Use the web UI to parse 100MB+ files locally.' },
+              { success: false, error: 'File exceeds 10MB Worker limit. Use the web UI to parse 250MB+ files locally.' },
               413,
               request,
               env
@@ -1409,7 +1538,6 @@ export default {
       }
     }
 
-    // Serve static frontend assets if bound (Workers static hosting / wrangler dev)
     if (env?.ASSETS) {
       const assetResponse = await env.ASSETS.fetch(request);
       const modifiedHeaders = new Headers(assetResponse.headers);
@@ -1428,13 +1556,13 @@ export default {
 
 function getPortfolioDemoReport() {
   return {
-    filename: 'demo_screenconnect_evilginx_campaign.pcap',
+    filename: 'demo_c2_beacon_and_aitm_campaign.pcapng',
     summary: {
       threatScore: 100,
       threatLevel: 'CRITICAL',
       findingsCount: 4,
-      criticalCount: 4,
-      highCount: 0,
+      criticalCount: 3,
+      highCount: 1,
       mediumCount: 0,
       lowCount: 0,
       totalPackets: 4500,
@@ -1445,61 +1573,69 @@ function getPortfolioDemoReport() {
     },
     findings: [
       {
-        title: '[AITM-001] Combo-Squatted ConnectWise ScreenConnect Domain Identified',
-        description: "Observed DNS resolution for 'cloud.screenconnect.com.vu' masquerading as genuine ConnectWise ScreenConnect infrastructure on abnormal Vanuatu ccTLD (.com.vu).",
+        title: 'Behavioral Hunt: Periodic C2 Beaconing Detected (60.02s Interval)',
+        description: "Endpoint 192.168.1.145 exhibited 28 periodic check-ins to 'cloud.screenconnect.com.vu:443' with 4.2% timing jitter (Coefficient of Variation), matching automated C2 heartbeat behavior.",
         severity: 'critical',
-        evidence: [{ field: 'Observed Host', value: 'cloud.screenconnect.com.vu', context: 'Spoofed Reverse Proxy' }],
-        mitigation: 'Block domain immediately on perimeter firewalls. Invalidate active administrative session tokens.'
+        evidence: [
+          { field: 'Beacon Destination', value: 'cloud.screenconnect.com.vu:443', context: 'TCP · 28 check-ins' },
+          { field: 'Timing Regularity', value: 'Every ~60.02s (±4.2% jitter)', context: 'Beacon Score: 95/100' }
+        ],
+        mitigation: 'Isolate endpoint and inspect the process holding an open socket to this destination for C2 implants.'
       },
       {
-        title: '[Sigma] Evilginx2 Credential Harvester URI Pattern',
-        description: "Matched Sigma rule 'SIGMA-NET-001' on request 'GET cloud.screenconnect.com.vu/s/d99ba53e17d5509d3416c9785af20a206135adc787804d3c3e164ef096792057.js'.",
+        title: 'Masquerading: Combo-Squatted ConnectWise ScreenConnect Domain (MITRE T1036.005)',
+        description: "Domain 'cloud.screenconnect.com.vu' impersonates ConnectWise ScreenConnect infrastructure (screenconnect.com) with HIGH confidence (TLD: .com.vu).",
         severity: 'critical',
-        evidence: [{ field: 'URI Path', value: '/s/d99ba53e...', context: 'Evilginx Lure Script' }],
-        mitigation: 'Quarantine infected endpoint and force session revocation across ConnectWise tenant.'
+        evidence: [
+          { field: 'Observed Host', value: 'cloud.screenconnect.com.vu', context: 'Spoofed Infrastructure (.com.vu)' },
+          { field: 'Impersonated Service', value: 'ConnectWise ScreenConnect', context: 'RMM Infrastructure' }
+        ],
+        mitigation: 'Sinkhole domain in recursive DNS resolvers and treat any credential/RMM activity toward it as compromised.'
       },
       {
-        title: 'Administrative Phishing Gate Path Identified',
-        description: "Target requested credential/billing lure URI '/UpdateAccountBillinginformation'.",
-        severity: 'critical',
-        evidence: [{ field: 'URI Path', value: '/UpdateAccountBillinginformation', context: 'AiTM Phishing Gate' }],
-        mitigation: 'Enforce hardware FIDO2 authentication keys across all administrative accounts.'
+        title: 'Behavioral Hunt: Direct-to-IP TLS Session Without SNI (MITRE T1071.001)',
+        description: 'Client 192.168.1.145 established encrypted TLS traffic directly to IP 185.220.101.44:8443 without a DNS lookup or TLS Server Name Indication (SNI).',
+        severity: 'high',
+        evidence: [
+          { field: 'Target Socket', value: '185.220.101.44:8443', context: 'No DNS / No TLS SNI' },
+          { field: 'Flow Volume', value: '64 packets (12400B out / 4820B in)', context: 'Direct IP Egress' }
+        ],
+        mitigation: 'Inspect endpoint process initiating raw IP TLS connections and block unapproved direct-IP egress.'
       },
       {
-        title: 'Multi-Stage Phishing Chain: ESP Redirect -> Combo-Squat Host',
-        description: "Inbound email tracking gateway 'r.bnpmail.collaborativeperks.com' chained directly into TLS handshake for 'cloud.screenconnect.com.vu'.",
+        title: 'Compound Threat Chain Confirmed on cloud.screenconnect.com.vu',
+        description: "Host 'cloud.screenconnect.com.vu' triggered multiple independent behavioral/TTP indicators (c2-beacon, masquerading, relay-artifact).",
         severity: 'critical',
-        evidence: [{ field: 'Chain Flow', value: 'r.bnpmail.collaborativeperks.com -> cloud.screenconnect.com.vu', context: 'ESP Redirect Funnel' }],
-        mitigation: 'Block email sender domain and sinkhole redirector hops at Secure Email Gateway.'
+        evidence: [{ field: 'Combined Signals', value: 'c2-beacon, masquerading, relay-artifact', context: 'Multi-Technique Correlation' }],
+        mitigation: 'Contain communicating endpoints immediately, block host at perimeter, and revoke active sessions.'
       }
     ],
     domains: [
       { domain: 'cloud.screenconnect.com.vu', ips: ['104.21.90.211'], queryCount: 28, brand: 'ConnectWise ScreenConnect', isLookalike: true, verified: false, ttl: '60s' },
       { domain: 'r.bnpmail.collaborativeperks.com', ips: ['172.246.243.65'], queryCount: 6, brand: null, isLookalike: false, verified: false, ttl: '300s' },
-      { domain: 'client.wns.windows.com', ips: ['20.190.151.38'], queryCount: 14, brand: 'Microsoft 365', isLookalike: false, verified: true, ttl: '3600s' },
+      { domain: 'login.microsoftonline.com', ips: ['20.190.151.38'], queryCount: 14, brand: 'Microsoft 365', isLookalike: false, verified: true, ttl: '3600s' },
       { domain: 'www.googletagmanager.com', ips: ['142.250.190.42'], queryCount: 24, brand: 'Google Workspace', isLookalike: false, verified: true, ttl: '300s' }
     ],
     tlsSessions: [
       { sni: 'cloud.screenconnect.com.vu', clientIP: '192.168.1.145', serverIP: '104.21.90.211', serverPort: 443, tlsVersion: 'TLSv1.3', alpn: 'h2', isSuspicious: true },
-      { sni: 'client.wns.windows.com', clientIP: '192.168.1.145', serverIP: '20.190.151.38', serverPort: 443, tlsVersion: 'TLSv1.3', alpn: 'h2', isSuspicious: false }
+      { sni: 'login.microsoftonline.com', clientIP: '192.168.1.145', serverIP: '20.190.151.38', serverPort: 443, tlsVersion: 'TLSv1.3', alpn: 'h2', isSuspicious: false }
     ],
     httpFlows: [
-      { method: 'GET', host: 'r.bnpmail.collaborativeperks.com', path: '/tr/cl/M3WL83YS6QX7XCqwt4fVxYFZqcGY0nJ8...', statusCode: 302, location: 'cloud.screenconnect.com.vu', isLogin: false, hasSetCookie: false, hasIdpCookie: false, proxyTarget: null },
-      { method: 'GET', host: 'cloud.screenconnect.com.vu', path: '/s/d99ba53e17d5509d3416c9785af20a206135adc787804d3c3e164ef096792057.js', statusCode: 200, location: null, isLogin: false, hasSetCookie: false, hasIdpCookie: false, proxyTarget: null },
-      { method: 'GET', host: 'cloud.screenconnect.com.vu', path: '/UpdateAccountBillinginformation', statusCode: 200, location: 'ConnectWise', isLogin: true, hasSetCookie: true, hasIdpCookie: true, proxyTarget: 'ConnectWise' }
+      { method: 'GET', host: 'cloud.screenconnect.com.vu', path: '/s/d99ba53e17d5509d3416c9785af20a206135adc787804d3c3e164ef096792057.js', statusCode: 200, isLogin: false, hasSetCookie: false, hasIdpCookie: false, proxyTarget: null },
+      { method: 'POST', host: 'cloud.screenconnect.com.vu', path: '/UpdateAccountBillinginformation', statusCode: 200, isLogin: true, hasSetCookie: true, hasIdpCookie: true, proxyTarget: 'ConnectWise ScreenConnect' }
     ],
     flowTimeline: [
-      { time: new Date().toISOString(), severity: 'critical', event: '[AITM-001] Combo-Squatted ConnectWise ScreenConnect Domain', detail: 'DNS resolution for cloud.screenconnect.com.vu' },
-      { time: new Date().toISOString(), severity: 'critical', event: '[Sigma] Evilginx2 URI Pattern', detail: 'GET /s/d99ba53e...js' }
+      { time: new Date().toISOString(), severity: 'critical', event: 'Behavioral Hunt: Periodic C2 Beaconing Detected (60.02s Interval)', detail: '192.168.1.145 -> cloud.screenconnect.com.vu:443 (±4.2% jitter)' },
+      { time: new Date().toISOString(), severity: 'critical', event: 'Masquerading: Combo-Squatted ConnectWise ScreenConnect Domain', detail: 'DNS & TLS SNI observed for cloud.screenconnect.com.vu' }
     ],
     iocMetadata: {
       lookalikeDomains: ['cloud.screenconnect.com.vu'],
       suspiciousSNIs: ['cloud.screenconnect.com.vu'],
-      redirectChains: ['r.bnpmail.collaborativeperks.com -> cloud.screenconnect.com.vu'],
+      redirectChains: ['192.168.1.145 -> cloud.screenconnect.com.vu:443 periodic beacon (~60.02s, jitter 4.2%)'],
       loginPOSTs: ['POST cloud.screenconnect.com.vu/UpdateAccountBillinginformation'],
       iocMatches: [
-        { severity: 'critical', value: 'cloud.screenconnect.com.vu', type: 'Combo-Squat Domain' },
-        { severity: 'critical', value: 'cloud.screenconnect.com.vu/s/d99ba53e...', type: 'Evilginx Lure Script' }
+        { severity: 'critical', value: 'cloud.screenconnect.com.vu:443', type: 'C2 Beacon (~60.02s)' },
+        { severity: 'high', value: '185.220.101.44:8443', type: 'SNI-Less Direct-IP TLS' }
       ]
     }
   };
