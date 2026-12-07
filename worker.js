@@ -12,6 +12,7 @@ const TIME_CHECK_INTERVAL = 32;
 const MAX_UNIQUE_DOMAINS = 2000;
 const MAX_DISPLAY_TLS_SESSIONS = 40;
 const MAX_DISPLAY_HTTP_FLOWS = 40;
+const MAX_DISPLAY_NETFLOWS = 80;
 const MAX_ENRICHMENT_CANDIDATES = 5;
 const ENRICHMENT_FETCH_TIMEOUT_MS = 3500;
 
@@ -826,6 +827,7 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
   const domains = [];
   const tlsSessions = [];
   const httpFlows = [];
+  const netflows = [];
   const iocMatches = [];
   const lookalikeDomains = [];
   const suspiciousSNIs = [];
@@ -875,11 +877,13 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
     const isBenign = fb.domain ? isDomainBenign(fb.domain) : false;
 
     if (!hostSignals.has(hostLabel)) hostSignals.set(hostLabel, new Set());
+    let flowRisk = isBenign ? 'benign' : 'neutral';
 
     // A. Periodic C2 Beaconing (Requires >= 8 check-ins & low CV jitter)
     if (!isBenign && Number(fb.beaconScore) >= 65 && Number(fb.beaconCount) >= 8) {
       const score = Number(fb.beaconScore);
       const isHighConfidence = score >= 80;
+      flowRisk = isHighConfidence ? 'critical' : 'high';
       threatScore += isHighConfidence ? 40 : 25;
       hostSignals.get(hostLabel).add('c2-beacon');
       redirectChains.push(`${fb.clientIP} -> ${hostLabel}:${serverPort} periodic beacon (~${fb.avgIntervalSec}s, jitter ${fb.jitterPct}%)`);
@@ -913,6 +917,7 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
 
     // B. Long-Lived Persistent Connection (Reverse Shell / RMM / Interactive C2 Tunnel)
     if (!isBenign && Number(fb.durationSec) >= 300 && Number(fb.packets) >= 40) {
+      if (flowRisk !== 'critical') flowRisk = 'high';
       threatScore += 25;
       hostSignals.get(hostLabel).add('long-connection');
       findings.push({
@@ -934,6 +939,7 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
 
     // C. Direct-to-IP / SNI-Less HTTPS Evasion
     if (!fb.domain && !fb.hasSni && (serverPort === 443 || serverPort === 8443) && Number(fb.packets) >= 12) {
+      if (flowRisk !== 'critical') flowRisk = 'high';
       threatScore += 20;
       hostSignals.get(hostLabel).add('direct-ip-tls');
       findings.push({
@@ -955,6 +961,7 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
 
     // D. Asymmetric Outbound Data Staging / Exfiltration
     if (!isBenign && Number(fb.bytesOut) >= 500000 && Number(fb.bytesOut) > Number(fb.bytesIn) * 4) {
+      if (flowRisk !== 'critical') flowRisk = 'high';
       threatScore += 25;
       hostSignals.get(hostLabel).add('exfiltration-asymmetry');
       findings.push({
@@ -968,6 +975,23 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
         mitigation: 'Review proxy/DLP logs and endpoint file-access telemetry for archived data staged prior to transfer.'
       });
     }
+
+    netflows.push({
+      clientIP: String(fb.clientIP || 'internal'),
+      serverIP: String(fb.serverIP || ''),
+      serverPort,
+      proto: String(fb.proto || 'TCP'),
+      domain: normalizeDomain(fb.domain) || '',
+      packets: Number(fb.packets) || 0,
+      bytesOut: Number(fb.bytesOut) || 0,
+      bytesIn: Number(fb.bytesIn) || 0,
+      durationSec: Number(fb.durationSec) || 0,
+      beaconCount: Number(fb.beaconCount) || 0,
+      avgIntervalSec: fb.avgIntervalSec ?? null,
+      jitterPct: fb.jitterPct ?? null,
+      beaconScore: Number(fb.beaconScore) || 0,
+      risk: flowRisk
+    });
   }
 
   // 2. Evaluate TLS Sessions
@@ -1192,6 +1216,13 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
       if (!hostSignals.has(result.domain)) hostSignals.set(result.domain, new Set());
       hostSignals.get(result.domain).add('threat-intel-corroborated');
 
+      // Escalate matching NetFlow edge risk if corroborated
+      for (const nf of netflows) {
+        if (nf.domain === result.domain && nf.risk !== 'critical') {
+          nf.risk = result.strength === 'strong' ? 'critical' : 'high';
+        }
+      }
+
       const familyLabel = result.families.length ? result.families.join(', ') : 'unattributed';
       const sourceLabel = result.sources.join(' + ');
       const sampleRef = result.sampleIds.length ? ` [Sample: ${result.sampleIds[0]}]` : '';
@@ -1240,7 +1271,7 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
     }
   }
 
-  // 7. Multi-Stage AiTM Session Replay Check (Requires confirmed IdP masquerading/staging, never unattributed hits)
+  // 7. Multi-Stage AiTM Session Replay Check
   const accessesIdpAuthCdn = domains.some((d) => hasSuffixInSet(d.domain, IDP_LEGIT_SET));
   const hasConfirmedAitmOrigin =
     lookalikeDomains.length > 0 ||
@@ -1280,6 +1311,14 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
 
   const totalDnsQueries = Array.from(domainMap.values()).reduce((sum, d) => sum + (d.queries || 0), 0);
 
+  // Sort NetFlows: critical/high first, then by total bytes descending
+  const riskRank = { critical: 0, high: 1, neutral: 2, benign: 3 };
+  netflows.sort((a, b) => {
+    const rDiff = (riskRank[a.risk] ?? 2) - (riskRank[b.risk] ?? 2);
+    if (rDiff !== 0) return rDiff;
+    return (b.bytesOut + b.bytesIn) - (a.bytesOut + a.bytesIn);
+  });
+
   return {
     filename,
     summary: {
@@ -1300,6 +1339,7 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
     domains,
     tlsSessions,
     httpFlows,
+    netflows: netflows.slice(0, MAX_DISPLAY_NETFLOWS),
     flowTimeline: findings.map((f) => ({
       time: new Date().toISOString(),
       severity: f.severity,
@@ -1628,6 +1668,13 @@ function getPortfolioDemoReport() {
     httpFlows: [
       { method: 'GET', host: 'cloud.screenconnect.com.vu', path: '/s/d99ba53e17d5509d3416c9785af20a206135adc787804d3c3e164ef096792057.js', statusCode: 200, isLogin: false, hasSetCookie: false, hasIdpCookie: false, proxyTarget: null },
       { method: 'POST', host: 'cloud.screenconnect.com.vu', path: '/UpdateAccountBillinginformation', statusCode: 200, isLogin: true, hasSetCookie: true, hasIdpCookie: true, proxyTarget: 'ConnectWise ScreenConnect' }
+    ],
+    netflows: [
+      { clientIP: '192.168.1.145', serverIP: '104.21.90.211', serverPort: 443, proto: 'TCP', domain: 'cloud.screenconnect.com.vu', packets: 312, bytesOut: 48200, bytesIn: 194500, durationSec: 1680.4, beaconCount: 28, avgIntervalSec: 60.02, jitterPct: 4.2, beaconScore: 95, risk: 'critical' },
+      { clientIP: '192.168.1.145', serverIP: '185.220.101.44', serverPort: 8443, proto: 'TCP', domain: '', packets: 64, bytesOut: 12400, bytesIn: 4820, durationSec: 410.2, beaconCount: 9, avgIntervalSec: 45.5, jitterPct: 11.4, beaconScore: 95, risk: 'high' },
+      { clientIP: '192.168.1.145', serverIP: '172.246.243.65', serverPort: 443, proto: 'TCP', domain: 'r.bnpmail.collaborativeperks.com', packets: 28, bytesOut: 4120, bytesIn: 18900, durationSec: 3.1, beaconCount: 2, avgIntervalSec: null, jitterPct: null, beaconScore: 0, risk: 'neutral' },
+      { clientIP: '192.168.1.145', serverIP: '20.190.151.38', serverPort: 443, proto: 'TCP', domain: 'login.microsoftonline.com', packets: 185, bytesOut: 22100, bytesIn: 142000, durationSec: 18.5, beaconCount: 3, avgIntervalSec: null, jitterPct: null, beaconScore: 0, risk: 'benign' },
+      { clientIP: '192.168.1.145', serverIP: '142.250.190.42', serverPort: 443, proto: 'TCP', domain: 'www.googletagmanager.com', packets: 94, bytesOut: 9800, bytesIn: 88400, durationSec: 6.2, beaconCount: 2, avgIntervalSec: null, jitterPct: null, beaconScore: 0, risk: 'benign' }
     ],
     flowTimeline: [
       { time: new Date().toISOString(), severity: 'critical', event: 'Behavioral Hunt: Periodic C2 Beaconing Detected (60.02s Interval)', detail: '192.168.1.145 -> cloud.screenconnect.com.vu:443 (±4.2% jitter)' },
