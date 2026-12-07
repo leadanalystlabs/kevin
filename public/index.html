@@ -129,6 +129,7 @@
     <!-- Tabs -->
     <div class="tabs">
       <button class="tab active" data-tab="findings">Findings</button>
+      <button class="tab" data-tab="netflow">NetFlow Map</button>
       <button class="tab" data-tab="domains">Domains</button>
       <button class="tab" data-tab="tls">TLS Sessions</button>
       <button class="tab" data-tab="http">HTTP Flows</button>
@@ -139,6 +140,35 @@
     <!-- Tab Content: Findings -->
     <div id="tab-findings" class="tab-content active">
       <div id="findings-list" class="findings-list"></div>
+    </div>
+
+    <!-- Tab Content: NetFlow Visualizer -->
+    <div id="tab-netflow" class="tab-content">
+      <div class="netflow-panel" style="background: rgba(15, 23, 42, 0.45); border: 1px solid rgba(148, 163, 184, 0.18); border-radius: 12px; padding: 16px;">
+        <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px;">
+          <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
+            <button type="button" class="btn btn-secondary netflow-filter active" data-nf-filter="all">All Flows</button>
+            <button type="button" class="btn btn-secondary netflow-filter" data-nf-filter="suspicious">Suspicious / Beacons</button>
+            <button type="button" class="btn btn-secondary netflow-filter" data-nf-filter="top-bytes">Top 12 by Volume</button>
+          </div>
+          <div style="display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.78rem; font-family: 'JetBrains Mono', monospace; color: #94a3b8;">
+            <span><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:#ef4444;margin-right:5px;"></span>Critical (Beacon/AiTM)</span>
+            <span><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:#f59e0b;margin-right:5px;"></span>High (Long/SNI-less)</span>
+            <span><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:#64748b;margin-right:5px;"></span>Unverified</span>
+            <span><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:#10b981;margin-right:5px;"></span>Verified Benign</span>
+          </div>
+        </div>
+
+        <div style="position: relative; width: 100%; overflow: hidden; border-radius: 8px; border: 1px solid rgba(148, 163, 184, 0.15); background: #090d16;">
+          <canvas id="netflow-canvas" style="display: block; width: 100%; height: 440px;"></canvas>
+          <div id="netflow-tooltip" class="hidden" style="position: absolute; pointer-events: none; background: rgba(15, 23, 42, 0.96); border: 1px solid rgba(56, 189, 248, 0.45); color: #f8fafc; padding: 10px 12px; border-radius: 8px; font-size: 0.78rem; font-family: 'JetBrains Mono', monospace; box-shadow: 0 10px 25px rgba(0,0,0,0.45); z-index: 10; max-width: 340px;"></div>
+        </div>
+
+        <div style="margin-top: 18px;">
+          <h3 style="font-size: 0.92rem; margin: 0 0 10px; font-family: 'JetBrains Mono', monospace; letter-spacing: 0.03em;">FLOW VOLUME &amp; UPLOAD/DOWNLOAD ASYMMETRY</h3>
+          <div id="netflow-bars" style="display: flex; flex-direction: column; gap: 8px;"></div>
+        </div>
+      </div>
     </div>
 
     <!-- Tab Content: Domains -->
