@@ -86,7 +86,8 @@ const MONITORED_BRANDS = {
       'msedge.net', 'a-msedge.net', 'b-msedge.net', 'c-msedge.net',
       'ax-msedge.net', 'bx-msedge.net', 'ln-msedge.net', 't-msedge.net',
       'dc-msedge.net', 'msidentity.com', 'aadg.akadns.net',
-      'skype.com', 'teams.office.com', 'cloudapp.azure.com', 'azurefd.net',
+      'skype.com', 'teams.office.com', 'cloudapp.azure.com',
+      'azurefd.net', 'tm-azurefd.net',
       'onecdn.static.microsoft', 'static.microsoft', 'bing.com', 'office.net'
     ]
   },
@@ -728,7 +729,7 @@ function extractTelemetryFromBytes(bytes) {
     if (proto === 17 && l4Offset + 8 <= frame.length) {
       udpCount++;
       const srcPort = (frame[l4Offset] << 8) | frame[l4Offset + 1];
-      const dstPort = (frame[l4Offset] << 8) | frame[l4Offset + 3];
+      const dstPort = (frame[l4Offset + 2] << 8) | frame[l4Offset + 3];
       if (srcPort === 53 || dstPort === 53) {
         const dns = parseDnsPayload(frame.subarray(l4Offset + 8));
         if (dns) {
@@ -1080,7 +1081,6 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
     const { benign, squat, cosAbuse } = evalHost(dom);
     if (!hostSignals.has(dom)) hostSignals.set(dom, new Set());
 
-    // True Fast-Flux requires BOTH short TTL (<= 60s) AND high IP rotation (>= 5 distinct IPs)
     if (!benign && info.ttl !== null && info.ttl <= 60 && info.ips.length >= 5) {
       threatScore += 20;
       hostSignals.get(dom).add('fast-flux-dns');
@@ -1175,7 +1175,7 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
     })
     .slice(0, MAX_ENRICHMENT_CANDIDATES);
 
-  const corroboratedDomains = [];
+  const strongCorroboratedDomains = [];
   if (candidatesToQuery.length > 0 && env) {
     const settledEnrichments = await Promise.allSettled(
       candidatesToQuery.map((c) => enrichCandidate(c, env))
@@ -1186,7 +1186,9 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
       const result = entry.value;
       const candidate = candidatesToQuery[idx];
 
-      corroboratedDomains.push(result.domain);
+      if (result.strength === 'strong') {
+        strongCorroboratedDomains.push(result.domain);
+      }
       if (!hostSignals.has(result.domain)) hostSignals.set(result.domain, new Set());
       hostSignals.get(result.domain).add('threat-intel-corroborated');
 
@@ -1238,12 +1240,15 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
     }
   }
 
-  // 7. Multi-Stage AiTM Session Replay Check
+  // 7. Multi-Stage AiTM Session Replay Check (Requires confirmed IdP masquerading/staging, never unattributed hits)
   const accessesIdpAuthCdn = domains.some((d) => hasSuffixInSet(d.domain, IDP_LEGIT_SET));
-  const hasUntrustedOrigin = lookalikeDomains.length > 0 || foundCosAbuse || corroboratedDomains.length > 0;
+  const hasConfirmedAitmOrigin =
+    lookalikeDomains.length > 0 ||
+    foundCosAbuse ||
+    strongCorroboratedDomains.length > 0;
 
-  if (hasUntrustedOrigin && accessesIdpAuthCdn) {
-    const originDomain = lookalikeDomains[0] || corroboratedDomains[0] || 'suspect staging origin';
+  if (hasConfirmedAitmOrigin && accessesIdpAuthCdn) {
+    const originDomain = lookalikeDomains[0] || strongCorroboratedDomains[0] || 'suspect staging origin';
     threatScore += 25;
     const campaignEvidence = `${originDomain} co-occurs with live identity-provider authentication traffic in the same capture`;
     redirectChains.push(campaignEvidence);
