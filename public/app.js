@@ -5,8 +5,6 @@
 (function () {
   'use strict';
 
-  // When served directly via Cloudflare Workers (e.g. kevin.leadanalystlabs.com or wrangler dev :8787),
-  // API_BASE stays '' (same-origin). When opened from *.github.io or a static local server, it calls PRODUCTION_WORKER_URL.
   var PRODUCTION_WORKER_URL = 'https://kevin.leadanalystlabs.com';
   var host = window.location.hostname;
   var isExternalStaticHost =
@@ -16,10 +14,9 @@
   var API_BASE = isExternalStaticHost ? PRODUCTION_WORKER_URL : '';
   var MAX_LOCAL_PCAP_BYTES = 250 * 1024 * 1024; // 250MB local Web Worker limit
 
-  // State
   var currentResult = null;
   var turnstileToken = '';
-  var pendingFile = null; // Queues dropped PCAP if Turnstile Managed check is still running
+  var pendingFile = null;
 
   // ===== Turnstile Managed Callbacks =====
   window.onTurnstileSuccess = function (token) {
@@ -47,7 +44,6 @@
     );
   };
 
-  // DOM elements
   var dropzone = document.getElementById('dropzone');
   var fileInput = document.getElementById('file-input');
   var demoBtn = document.getElementById('demo-btn');
@@ -118,7 +114,7 @@
 
   if (demoBtn) {
     demoBtn.addEventListener('click', function () {
-      showStatus('loading', 'Loading demo analysis...');
+      showStatus('loading', 'Loading demo hunt report...');
       fetch(API_BASE + '/api/demo')
         .then(function (res) { return res.json(); })
         .then(function (data) {
@@ -260,7 +256,7 @@
         showStatus(
           'loading',
           'Parsed ' + telemetry.totalPackets.toLocaleString() + ' packets (' +
-            telemetry.dnsEntries.length + ' unique domains). Running Edge detection & Triage corroboration...'
+            telemetry.dnsEntries.length + ' unique domains). Running behavioral hunt & Triage corroboration...'
         );
 
         return fetch(API_BASE + '/api/analyze', {
@@ -341,7 +337,7 @@
   function renderFindings(findings) {
     var container = document.getElementById('findings-list');
     if (!findings.length) {
-      container.innerHTML = '<div class="finding-card"><p class="finding-description">No security findings detected in this capture.</p></div>';
+      container.innerHTML = '<div class="finding-card"><p class="finding-description">No behavioral C2, AiTM, or RMM threats detected in this capture.</p></div>';
       return;
     }
 
