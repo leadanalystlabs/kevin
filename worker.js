@@ -83,7 +83,9 @@ const MONITORED_BRANDS = {
       'office365.com', 'onmicrosoft.com', 'azure.com', 'windows.net',
       'windows.com', 'wns.windows.com', 'msftstatic.com', 'msauth.net',
       'msftauth.net', 'microsoftapp.net', 'azureedge.net', 'trafficmanager.net',
-      'msedge.net', 'ax-msedge.net', 'ln-msedge.net', 't-msedge.net',
+      'msedge.net', 'a-msedge.net', 'b-msedge.net', 'c-msedge.net',
+      'ax-msedge.net', 'bx-msedge.net', 'ln-msedge.net', 't-msedge.net',
+      'dc-msedge.net', 'msidentity.com', 'aadg.akadns.net',
       'skype.com', 'teams.office.com', 'cloudapp.azure.com', 'azurefd.net',
       'onecdn.static.microsoft', 'static.microsoft', 'bing.com', 'office.net'
     ]
@@ -118,7 +120,12 @@ const GLOBAL_BENIGN_ROOTS = [
   'hcaptcha.com', 'msn.com', 'bing.com', 'windowsupdate.com', 'msedge.net',
   'akadns.net', 'akamaized.net', 'akahost.net', 'edgesuite.net',
   'jquery.com', 'bootstrapcdn.com', 'apple.com', 'icloud.com',
-  'ntp.org', 'ubuntu.com', 'debian.org', 'redhat.com'
+  'ntp.org', 'ubuntu.com', 'debian.org', 'redhat.com',
+  'stripe.com', 'stripecdn.com', 'stripe.network', 'reddit.com', 'redditstatic.com',
+  'vimeo.com', 'vimeocdn.com', 'mux.com', 'linkedin.com', 'licdn.com',
+  'facebook.com', 'facebook.net', 'fbcdn.net', 'twitter.com', 't.co', 'x.com',
+  'tiktok.com', 'tiktokw.us', 'ttdns2.com', 'clarity.ms', 'scorecardresearch.com',
+  'vercel-dns.com', 'nelreports.net'
 ];
 
 const MULTI_PART_TLDS = new Set([
@@ -441,7 +448,6 @@ function extractPackets(bytes, startTime) {
     magic === 0x4d3cb2a1
   ) {
     const littleEndian = magic === 0xd4c3b2a1 || magic === 0x4d3cb2a1;
-    const isNano = magic === 0xa1b23c4d || magic === 0x4d3cb2a1;
     linkType = view.getUint32(20, littleEndian);
     let offset = 24;
     let sinceCheck = 0;
@@ -455,16 +461,13 @@ function extractPackets(bytes, startTime) {
         }
       }
 
-      const tsSecInt = view.getUint32(offset, littleEndian);
-      const tsSubSec = view.getUint32(offset + 4, littleEndian);
       const capLen = view.getUint32(offset + 8, littleEndian);
       offset += 16;
       if (capLen === 0 || capLen > 65535 || offset + capLen > bytes.byteLength) break;
 
       totalPackets++;
       if (frames.length < MAX_FRAMES_TO_PARSE) {
-        const tsSec = tsSecInt + tsSubSec / (isNano ? 1e9 : 1e6);
-        frames.push({ data: bytes.subarray(offset, offset + capLen), linkType, tsSec });
+        frames.push({ data: bytes.subarray(offset, offset + capLen), linkType });
       } else {
         truncated = true;
         break;
@@ -506,16 +509,13 @@ function extractPackets(bytes, startTime) {
         linkType = ifaceLinkTypes[1] ?? lt;
       } else if (blockType === 0x00000006 && blockLen >= 32) {
         const ifaceId = view.getUint32(offset + 8, littleEndian);
-        const tsHigh = view.getUint32(offset + 12, littleEndian);
-        const tsLow = view.getUint32(offset + 16, littleEndian);
         const capLen = view.getUint32(offset + 20, littleEndian);
         const pktStart = offset + 28;
         if (capLen > 0 && pktStart + capLen <= offset + blockLen - 4) {
           totalPackets++;
           if (frames.length < MAX_FRAMES_TO_PARSE) {
             const pktLink = ifaceLinkTypes[ifaceId + 1] ?? linkType;
-            const tsSec = (tsHigh * 4294967296 + tsLow) * 1e-6;
-            frames.push({ data: bytes.subarray(pktStart, pktStart + capLen), linkType: pktLink, tsSec });
+            frames.push({ data: bytes.subarray(pktStart, pktStart + capLen), linkType: pktLink });
           } else {
             truncated = true;
             break;
@@ -527,7 +527,7 @@ function extractPackets(bytes, startTime) {
         if (capLen > 0 && pktStart + capLen <= offset + blockLen - 4) {
           totalPackets++;
           if (frames.length < MAX_FRAMES_TO_PARSE) {
-            frames.push({ data: bytes.subarray(pktStart, pktStart + capLen), linkType, tsSec: 0 });
+            frames.push({ data: bytes.subarray(pktStart, pktStart + capLen), linkType });
           } else {
             truncated = true;
             break;
@@ -758,22 +758,21 @@ function extractTelemetryFromBytes(bytes) {
 
     if (proto === 6 && l4Offset + 20 <= frame.length) {
       tcpCount++;
-      const srcPort = (frame[l4Offset] << 8) | frame[l4Offset + 1];
-      const dstPort = (frame[l4Offset] << 8) | frame[l4Offset + 3];
+      const dstPort = (frame[l4Offset + 2] << 8) | frame[l4Offset + 3];
       const tcpHdrLen = ((frame[l4Offset + 12] >> 4) & 0x0f) * 4;
       const payloadOffset = l4Offset + tcpHdrLen;
       if (payloadOffset >= frame.length) continue;
 
       const payload = frame.subarray(payloadOffset);
 
-      if ((dstPort === 443 || srcPort === 443 || dstPort === 8443) && payload.length > 50 && payload[0] === 0x16 && payload[5] === 0x01) {
+      if (payload.length > 45 && payload[0] === 0x16 && payload[5] === 0x01) {
         const sni = extractTlsSni(payload);
         if (sni && tlsRecords.length < 250) {
           tlsRecords.push({ sni, clientIP: srcIP, serverIP: dstIP, serverPort: dstPort });
         }
       }
 
-      if (payload.length > 10 && (dstPort === 80 || dstPort === 8080 || srcPort === 80 || srcPort === 8080 || dstPort === 443)) {
+      if (payload.length > 10) {
         const sample = decoder.decode(payload.subarray(0, Math.min(payload.length, 1024)));
         const reqMatch = sample.match(HTTP_REQUEST_LINE_REGEX);
         if (reqMatch && httpRecords.length < 250) {
@@ -862,31 +861,34 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
     });
   }
 
-  // 1. Behavioral Network Hunting (Active Countermeasures Methodology: Beacons, Long Flows, Exfil, SNI-less TLS)
+  // 1. Behavioral Network Hunting (Beacons, Persistent Tunnels, Exfiltration, SNI-less TLS)
   const enrichmentCandidates = [];
   const flowBehaviors = Array.isArray(telemetry.flowBehaviors) ? telemetry.flowBehaviors.slice(0, 400) : [];
 
   for (const fb of flowBehaviors) {
+    const serverPort = Number(fb.serverPort) || 0;
+    if (serverPort >= 49152) continue;
+
     const hostLabel = normalizeDomain(fb.domain) || String(fb.serverIP || '');
     if (!hostLabel) continue;
     const isBenign = fb.domain ? isDomainBenign(fb.domain) : false;
 
     if (!hostSignals.has(hostLabel)) hostSignals.set(hostLabel, new Set());
 
-    // A. Periodic C2 Beaconing (Low-jitter regular check-in interval)
-    if (!isBenign && Number(fb.beaconScore) >= 65 && Number(fb.beaconCount) >= 4) {
+    // A. Periodic C2 Beaconing (Requires >= 8 check-ins & low CV jitter)
+    if (!isBenign && Number(fb.beaconScore) >= 65 && Number(fb.beaconCount) >= 8) {
       const score = Number(fb.beaconScore);
       const isHighConfidence = score >= 80;
       threatScore += isHighConfidence ? 40 : 25;
       hostSignals.get(hostLabel).add('c2-beacon');
-      redirectChains.push(`${fb.clientIP} -> ${hostLabel}:${fb.serverPort} periodic beacon (~${fb.avgIntervalSec}s, jitter ${fb.jitterPct}%)`);
+      redirectChains.push(`${fb.clientIP} -> ${hostLabel}:${serverPort} periodic beacon (~${fb.avgIntervalSec}s, jitter ${fb.jitterPct}%)`);
 
       findings.push({
         title: `Behavioral Hunt: Periodic C2 Beaconing Detected (${fb.avgIntervalSec}s Interval)`,
-        description: `Endpoint ${fb.clientIP} exhibited ${fb.beaconCount} periodic check-ins to '${hostLabel}:${fb.serverPort}' with ${fb.jitterPct}% timing jitter (Coefficient of Variation), matching automated C2 heartbeat behavior.`,
+        description: `Endpoint ${fb.clientIP} exhibited ${fb.beaconCount} periodic check-ins to '${hostLabel}:${serverPort}' with ${fb.jitterPct}% timing jitter (Coefficient of Variation), matching automated C2 heartbeat behavior.`,
         severity: isHighConfidence ? 'critical' : 'high',
         evidence: [
-          { field: 'Beacon Destination', value: `${hostLabel}:${fb.serverPort}`, context: `${fb.proto} · ${fb.beaconCount} check-ins` },
+          { field: 'Beacon Destination', value: `${hostLabel}:${serverPort}`, context: `${fb.proto} · ${fb.beaconCount} check-ins` },
           { field: 'Timing Regularity', value: `Every ~${fb.avgIntervalSec}s (±${fb.jitterPct}% jitter)`, context: `Beacon Score: ${score}/100` }
         ],
         mitigation: 'Isolate endpoint and inspect the process holding an open socket to this destination for C2 implants (Cobalt Strike, Sliver, Mythic, or custom RAT).'
@@ -894,7 +896,7 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
 
       iocMatches.push({
         severity: isHighConfidence ? 'critical' : 'high',
-        value: `${hostLabel}:${fb.serverPort}`,
+        value: `${hostLabel}:${serverPort}`,
         type: `C2 Beacon (~${fb.avgIntervalSec}s)`
       });
 
@@ -914,38 +916,38 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
       hostSignals.get(hostLabel).add('long-connection');
       findings.push({
         title: `Behavioral Hunt: Long-Lived Persistent Session (${Math.round(fb.durationSec)}s)`,
-        description: `Host ${fb.clientIP} maintained an active session with '${hostLabel}:${fb.serverPort}' for ${fb.durationSec}s across ${fb.packets} packets, characteristic of an interactive C2 tunnel or unauthorized RMM session.`,
+        description: `Host ${fb.clientIP} maintained an active session with '${hostLabel}:${serverPort}' for ${fb.durationSec}s across ${fb.packets} packets, characteristic of an interactive C2 tunnel or unauthorized RMM session.`,
         severity: 'high',
         evidence: [
-          { field: 'Persistent Flow', value: `${fb.clientIP} -> ${hostLabel}:${fb.serverPort}`, context: `Duration: ${fb.durationSec}s` },
+          { field: 'Persistent Flow', value: `${fb.clientIP} -> ${hostLabel}:${serverPort}`, context: `Duration: ${fb.durationSec}s` },
           { field: 'Volume', value: `${fb.packets} packets (${fb.bytesOut}B out / ${fb.bytesIn}B in)`, context: 'Sustained Session' }
         ],
         mitigation: 'Verify whether an approved remote-support session was active; otherwise terminate socket and collect memory/process telemetry.'
       });
       iocMatches.push({
         severity: 'high',
-        value: `${hostLabel}:${fb.serverPort}`,
+        value: `${hostLabel}:${serverPort}`,
         type: `Long Connection (${Math.round(fb.durationSec)}s)`
       });
     }
 
-    // C. Direct-to-IP / SNI-Less HTTPS Evasion (Bypassing DNS & Domain Reputation)
-    if (!fb.domain && !fb.hasSni && (Number(fb.serverPort) === 443 || Number(fb.serverPort) === 8443) && Number(fb.packets) >= 8) {
+    // C. Direct-to-IP / SNI-Less HTTPS Evasion
+    if (!fb.domain && !fb.hasSni && (serverPort === 443 || serverPort === 8443) && Number(fb.packets) >= 12) {
       threatScore += 20;
       hostSignals.get(hostLabel).add('direct-ip-tls');
       findings.push({
         title: 'Behavioral Hunt: Direct-to-IP TLS Session Without SNI (MITRE T1071.001)',
-        description: `Client ${fb.clientIP} established encrypted TLS traffic directly to IP ${fb.serverIP}:${fb.serverPort} without a DNS lookup or TLS Server Name Indication (SNI), a common C2 evasion technique.`,
+        description: `Client ${fb.clientIP} established encrypted TLS traffic directly to IP ${fb.serverIP}:${serverPort} without a DNS lookup or TLS Server Name Indication (SNI), a common C2 evasion technique.`,
         severity: 'high',
         evidence: [
-          { field: 'Target Socket', value: `${fb.serverIP}:${fb.serverPort}`, context: 'No DNS / No TLS SNI' },
+          { field: 'Target Socket', value: `${fb.serverIP}:${serverPort}`, context: 'No DNS / No TLS SNI' },
           { field: 'Flow Volume', value: `${fb.packets} packets (${fb.bytesOut}B out / ${fb.bytesIn}B in)`, context: 'Direct IP Egress' }
         ],
         mitigation: 'Inspect endpoint process initiating raw IP TLS connections and block unapproved direct-IP egress at perimeter firewall.'
       });
       iocMatches.push({
         severity: 'high',
-        value: `${fb.serverIP}:${fb.serverPort}`,
+        value: `${fb.serverIP}:${serverPort}`,
         type: 'SNI-Less Direct-IP TLS'
       });
     }
@@ -959,7 +961,7 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
         description: `Endpoint ${fb.clientIP} transmitted ${(fb.bytesOut / 1024).toFixed(1)} KB outbound to '${hostLabel}' vs ${(fb.bytesIn / 1024).toFixed(1)} KB inbound (>4:1 upload asymmetry).`,
         severity: 'high',
         evidence: [
-          { field: 'Destination', value: hostLabel, context: `${fb.proto}:${fb.serverPort}` },
+          { field: 'Destination', value: hostLabel, context: `${fb.proto}:${serverPort}` },
           { field: 'Byte Ratio', value: `${(fb.bytesOut / 1024).toFixed(1)} KB Out / ${(fb.bytesIn / 1024).toFixed(1)} KB In`, context: 'Upload-Heavy Flow' }
         ],
         mitigation: 'Review proxy/DLP logs and endpoint file-access telemetry for archived data staged prior to transfer.'
@@ -988,8 +990,8 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
         clientIP: String(tls.clientIP || '—'),
         serverIP: String(tls.serverIP || '—'),
         serverPort: Number(tls.serverPort) || 443,
-        tlsVersion: 'TLSv1.3',
-        alpn: 'h2',
+        tlsVersion: String(tls.tlsVersion || 'TLSv1.3'),
+        alpn: String(tls.alpn || 'h2'),
         isSuspicious: Boolean(squat || cosAbuse || hostSignals.get(sni)?.has('c2-beacon'))
       });
     }
@@ -1071,26 +1073,26 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
     }
   }
 
-  // 4. Evaluate Deduplicated Domains (Masquerading, Cloud Buckets, Fast-Flux Low TTL)
+  // 4. Evaluate Deduplicated Domains (Masquerading, Cloud Buckets, True Fast-Flux DNS)
   const unclassifiedCandidates = [];
 
   for (const [dom, info] of domainMap.entries()) {
     const { benign, squat, cosAbuse } = evalHost(dom);
     if (!hostSignals.has(dom)) hostSignals.set(dom, new Set());
 
-    // Low-TTL Fast-Flux / Dynamic C2 DNS Behavior
-    if (!benign && info.ttl !== null && info.ttl <= 60 && info.queries >= 5) {
-      threatScore += 15;
-      hostSignals.get(dom).add('low-ttl-dns');
+    // True Fast-Flux requires BOTH short TTL (<= 60s) AND high IP rotation (>= 5 distinct IPs)
+    if (!benign && info.ttl !== null && info.ttl <= 60 && info.ips.length >= 5) {
+      threatScore += 20;
+      hostSignals.get(dom).add('fast-flux-dns');
       findings.push({
-        title: `Behavioral Hunt: Low-TTL Fast-Flux DNS Behavior (${info.ttl}s TTL)`,
-        description: `Unverified domain '${dom}' returned a ${info.ttl}s TTL across ${info.queries} queries, a common technique for rapidly rotating C2/phishing infrastructure.`,
-        severity: 'medium',
+        title: `Behavioral Hunt: Fast-Flux DNS IP Rotation (${info.ttl}s TTL · ${info.ips.length} IPs)`,
+        description: `Unverified domain '${dom}' returned ${info.ips.length} distinct A-record IPs with a ${info.ttl}s TTL across ${info.queries} queries, indicative of fast-flux C2/phishing hosting.`,
+        severity: 'high',
         evidence: [
           { field: 'Domain', value: dom, context: `TTL: ${info.ttl}s · ${info.queries} queries` },
-          { field: 'Resolved IPs', value: info.ips.join(', ') || 'CNAME/Query', context: 'Rapid DNS Rotation' }
+          { field: 'Resolved IP Pool', value: info.ips.join(', '), context: `${info.ips.length} Rotating IPs` }
         ],
-        mitigation: 'Monitor passive DNS history for IP churn and correlate with outbound connection timing.'
+        mitigation: 'Pivot on ASN diversity across resolved IPs and block domain if unassociated with a sanctioned CDN.'
       });
     }
 
@@ -1158,7 +1160,7 @@ async function scoreAndEnrichTelemetry(telemetry, filename, env) {
     });
   }
 
-  // 5. Concurrent Threat-Intel Corroboration (Pyramid of Pain Bottom-Tier Confirmation)
+  // 5. Concurrent Threat-Intel Corroboration
   unclassifiedCandidates
     .sort((a, b) => b.queries - a.queries)
     .forEach((c) => enrichmentCandidates.push({ domain: c.domain, suspectedTTP: 'unclassified', riskScore: c.queries, priority: 3 }));
@@ -1444,7 +1446,6 @@ export default {
       const clientIp = request.headers.get('CF-Connecting-IP') || '';
 
       try {
-        // PATH A: Pre-parsed behavioral & metadata JSON from Browser Web Worker (supports 250MB+ local PCAPs)
         if (contentType.includes('application/json')) {
           if (contentLength > MAX_JSON_BYTES) {
             return jsonResponse({ success: false, error: 'Telemetry payload exceeds 2MB limit.' }, 413, request, env);
@@ -1477,7 +1478,6 @@ export default {
           return jsonResponse({ success: true, result }, 200, request, env);
         }
 
-        // PATH B: Direct multipart .pcap / .pcapng upload (<=10MB, <=4,000 frames, <=8ms CPU cutoff)
         if (contentType.includes('multipart/form-data')) {
           if (contentLength > MAX_BYTES + 65536) {
             return jsonResponse(
