@@ -1,7 +1,7 @@
 /**
  * Browser Web Worker: Local PCAP / PCAPNG Behavioral & Metadata Parser
- * Extracts packet timestamps, byte ratios, DNS, TLS SNI, and HTTP metadata locally
- * to detect C2 beaconing, long connections, exfiltration, and AiTM proxies.
+ * Extracts packet timestamps, true client->server byte ratios, DNS, TLS SNI/Version,
+ * and HTTP metadata locally in the browser.
  */
 'use strict';
 
@@ -15,7 +15,7 @@ const MAX_HTTP_RECORDS = 300;
 const MAX_TRACKED_FLOWS = 600;
 const MAX_FLOW_TIMESTAMPS = 64;
 
-const HTTP_REQUEST_LINE_REGEX = /^(GET|POST|HEAD)\s+([^\s]+)\s+HTTP\/1\.[01]/i;
+const HTTP_REQUEST_LINE_REGEX = /^(GET|POST|HEAD|PUT|OPTIONS)\s+([^\s]+)\s+HTTP\/1\.[01]/i;
 const HOST_HEADER_REGEX = /^Host:\s*([^\r\n]+)/im;
 const IDP_COOKIE_REGEX = /(?:ESTSAUTH|MSISAuth|session_admin_auth|idx=|DT=)/i;
 
@@ -110,7 +110,7 @@ function parseDnsPayload(bytes) {
   return { questions, answers };
 }
 
-function extractTlsSni(payload) {
+function extractTlsClientHello(payload) {
   if (payload.length < 44 || payload[0] !== 0x16 || payload[5] !== 0x01) return null;
   let pos = 43;
   const sessIdLen = payload[pos];
@@ -129,25 +129,47 @@ function extractTlsSni(payload) {
   pos += 2;
   const limit = Math.min(pos + extTotalLen, payload.length);
 
+  let sni = null;
+  let tlsVersion = 'TLSv1.2';
+  let alpn = 'http/1.1';
+
   while (pos + 4 <= limit) {
     const extType = (payload[pos] << 8) | payload[pos + 1];
     const extLen = (payload[pos + 2] << 8) | payload[pos + 3];
     pos += 4;
-    if (extType === 0 && extLen >= 5 && pos + extLen <= limit) {
+
+    if (extType === 0x0000 && extLen >= 5 && pos + extLen <= limit) {
       const nameType = payload[pos + 2];
       const nameLen = (payload[pos + 3] << 8) | payload[pos + 4];
       if (nameType === 0 && pos + 5 + nameLen <= limit) {
-        let sni = '';
+        let rawSni = '';
         for (let i = 0; i < nameLen; i++) {
           const ch = payload[pos + 5 + i];
-          if (ch >= 33 && ch <= 126) sni += String.fromCharCode(ch);
+          if (ch >= 33 && ch <= 126) rawSni += String.fromCharCode(ch);
         }
-        return normalizeDomain(sni);
+        sni = normalizeDomain(rawSni);
+      }
+    } else if (extType === 0x002b && extLen >= 3 && pos + extLen <= limit) {
+      for (let i = 1; i + 1 < extLen; i += 2) {
+        if (payload[pos + i] === 0x03 && payload[pos + i + 1] === 0x04) {
+          tlsVersion = 'TLSv1.3';
+          break;
+        }
+      }
+    } else if (extType === 0x0010 && extLen >= 4 && pos + extLen <= limit) {
+      const protoLen = payload[pos + 2];
+      if (protoLen > 0 && pos + 3 + protoLen <= limit) {
+        let protoStr = '';
+        for (let i = 0; i < protoLen; i++) {
+          protoStr += String.fromCharCode(payload[pos + 3 + i]);
+        }
+        if (protoStr) alpn = protoStr;
       }
     }
     pos += extLen;
   }
-  return null;
+
+  return { sni, tlsVersion, alpn };
 }
 
 function isPrivateIPv4(ip) {
@@ -178,30 +200,55 @@ self.onmessage = function (e) {
 
   const dnsMap = new Map();
   const ipToDomain = new Map();
+  const cnameToRoot = new Map();
   const tlsRecords = [];
   const seenTlsKeys = new Set();
   const httpRecords = [];
   const flowMap = new Map();
   const decoder = new TextDecoder('utf-8', { fatal: false });
 
-  function recordFlow(srcIP, dstIP, srcPort, dstPort, proto, payloadLen, tsSec, sniOrHost) {
-    // Orient flow from internal/ephemeral client -> external server
+  function resolveRootDomain(name) {
+    let cur = name;
+    let depth = 0;
+    while (cnameToRoot.has(cur) && depth < 6) {
+      cur = cnameToRoot.get(cur);
+      depth++;
+    }
+    return cur;
+  }
+
+  function recordFlow(srcIP, dstIP, srcPort, dstPort, proto, payloadLen, tsSec, sniOrHost, isSynOnly) {
+    const srcPriv = isPrivateIPv4(srcIP);
+    const dstPriv = isPrivateIPv4(dstIP);
+
     let clientIP = srcIP;
     let serverIP = dstIP;
     let serverPort = dstPort;
     let isOutbound = true;
 
-    if (!isPrivateIPv4(srcIP) && isPrivateIPv4(dstIP)) {
+    if (srcPriv && !dstPriv) {
+      clientIP = srcIP;
+      serverIP = dstIP;
+      serverPort = dstPort;
+      isOutbound = true;
+    } else if (!srcPriv && dstPriv) {
       clientIP = dstIP;
       serverIP = srcIP;
       serverPort = srcPort;
       isOutbound = false;
-    } else if (srcPort < 1024 && dstPort >= 1024) {
+    } else if (srcPort >= 49152 && dstPort < 49152) {
+      clientIP = srcIP;
+      serverIP = dstIP;
+      serverPort = dstPort;
+      isOutbound = true;
+    } else if (dstPort >= 49152 && srcPort < 49152) {
       clientIP = dstIP;
       serverIP = srcIP;
       serverPort = srcPort;
       isOutbound = false;
     }
+
+    if (serverPort >= 49152) return;
 
     if (isPrivateIPv4(serverIP) || serverIP === '255.255.255.255' || serverIP.startsWith('224.') || serverIP.startsWith('239.')) {
       return;
@@ -211,18 +258,18 @@ self.onmessage = function (e) {
     let flow = flowMap.get(key);
     if (!flow) {
       if (flowMap.size >= MAX_TRACKED_FLOWS) return;
+      const mappedDomain = sniOrHost || (ipToDomain.has(serverIP) ? resolveRootDomain(ipToDomain.get(serverIP)) : '');
       flow = {
         clientIP,
         serverIP,
         serverPort,
         proto,
-        domain: sniOrHost || ipToDomain.get(serverIP) || '',
+        domain: mappedDomain,
         packets: 0,
         bytesOut: 0,
         bytesIn: 0,
         firstTs: tsSec,
         lastTs: tsSec,
-        synCount: 0,
         hasSni: Boolean(sniOrHost),
         outboundTs: []
       };
@@ -234,7 +281,7 @@ self.onmessage = function (e) {
       flow.domain = sniOrHost;
       flow.hasSni = true;
     } else if (!flow.domain && ipToDomain.has(serverIP)) {
-      flow.domain = ipToDomain.get(serverIP);
+      flow.domain = resolveRootDomain(ipToDomain.get(serverIP));
     }
 
     if (tsSec > 0) {
@@ -244,10 +291,9 @@ self.onmessage = function (e) {
 
     if (isOutbound) {
       flow.bytesOut += payloadLen;
-      if (tsSec > 0 && flow.outboundTs.length < MAX_FLOW_TIMESTAMPS) {
-        // Record distinct outbound check-in / session timestamps (>= 0.5s apart to filter TCP ACKs/bursts)
+      if ((isSynOnly || payloadLen >= 24) && tsSec > 0 && flow.outboundTs.length < MAX_FLOW_TIMESTAMPS) {
         const prev = flow.outboundTs[flow.outboundTs.length - 1];
-        if (prev === undefined || tsSec - prev >= 0.5) {
+        if (prev === undefined || tsSec - prev >= 1.0) {
           flow.outboundTs.push(tsSec);
         }
       }
@@ -291,7 +337,6 @@ self.onmessage = function (e) {
 
     if (l4Offset >= frame.length) return;
 
-    // UDP
     if (proto === 17 && l4Offset + 8 <= frame.length) {
       udpCount++;
       const srcPort = (frame[l4Offset] << 8) | frame[l4Offset + 1];
@@ -321,21 +366,23 @@ self.onmessage = function (e) {
               entry.ips.add(a.ip);
               ipToDomain.set(a.ip, a.name);
             }
-            if (a.cname) entry.cnames.add(a.cname);
+            if (a.cname) {
+              entry.cnames.add(a.cname);
+              cnameToRoot.set(a.cname, a.name);
+            }
             if (a.ttl !== null && a.ttl !== undefined) entry.ttl = a.ttl;
           }
         }
       } else {
-        recordFlow(srcIP, dstIP, srcPort, dstPort, 'UDP', payloadLen, tsSec, '');
+        recordFlow(srcIP, dstIP, srcPort, dstPort, 'UDP', payloadLen, tsSec, '', false);
       }
       return;
     }
 
-    // TCP
     if (proto === 6 && l4Offset + 20 <= frame.length) {
       tcpCount++;
       const srcPort = (frame[l4Offset] << 8) | frame[l4Offset + 1];
-      const dstPort = (frame[l4Offset] << 8) | frame[l4Offset + 3];
+      const dstPort = (frame[l4Offset + 2] << 8) | frame[l4Offset + 3];
       const tcpFlags = frame[l4Offset + 13];
       const tcpHdrLen = ((frame[l4Offset + 12] >> 4) & 0x0f) * 4;
       const payloadOffset = l4Offset + tcpHdrLen;
@@ -343,20 +390,27 @@ self.onmessage = function (e) {
 
       let detectedHost = '';
 
-      if ((dstPort === 443 || srcPort === 443 || dstPort === 8443) && payload.length > 50 && payload[0] === 0x16 && payload[5] === 0x01) {
-        const sni = extractTlsSni(payload);
-        if (sni) {
-          detectedHost = sni;
-          ipToDomain.set(dstIP, sni);
-          const dedupKey = `${sni}|${dstIP}|${dstPort}`;
+      if (payload.length > 45 && payload[0] === 0x16 && payload[5] === 0x01) {
+        const hello = extractTlsClientHello(payload);
+        if (hello && hello.sni) {
+          detectedHost = hello.sni;
+          ipToDomain.set(dstIP, hello.sni);
+          const dedupKey = `${hello.sni}|${srcIP}|${dstIP}|${dstPort}`;
           if (!seenTlsKeys.has(dedupKey) && tlsRecords.length < MAX_TLS_RECORDS) {
             seenTlsKeys.add(dedupKey);
-            tlsRecords.push({ sni, clientIP: srcIP, serverIP: dstIP, serverPort: dstPort });
+            tlsRecords.push({
+              sni: hello.sni,
+              clientIP: srcIP,
+              serverIP: dstIP,
+              serverPort: dstPort,
+              tlsVersion: hello.tlsVersion,
+              alpn: hello.alpn
+            });
           }
         }
       }
 
-      if (payload.length > 10 && (dstPort === 80 || dstPort === 8080 || srcPort === 80 || srcPort === 8080 || dstPort === 443)) {
+      if (payload.length > 12) {
         const sample = decoder.decode(payload.subarray(0, Math.min(payload.length, 1024)));
         const reqMatch = sample.match(HTTP_REQUEST_LINE_REGEX);
         if (reqMatch && httpRecords.length < MAX_HTTP_RECORDS) {
@@ -377,10 +431,9 @@ self.onmessage = function (e) {
         }
       }
 
-      // Track TCP SYN or data packets for behavioral beacon/duration analysis
-      const isSyn = (tcpFlags & 0x02) !== 0 && (tcpFlags & 0x10) === 0;
-      if (isSyn || payload.length > 0) {
-        recordFlow(srcIP, dstIP, srcPort, dstPort, 'TCP', payload.length, tsSec, detectedHost);
+      const isSynOnly = (tcpFlags & 0x02) !== 0 && (tcpFlags & 0x10) === 0;
+      if (isSynOnly || payload.length > 0) {
+        recordFlow(srcIP, dstIP, srcPort, dstPort, 'TCP', payload.length, tsSec, detectedHost, isSynOnly);
       }
     }
   }
@@ -476,6 +529,24 @@ self.onmessage = function (e) {
     });
   }
 
+  // Synthesize DNS-correlated HTTPS sessions if capture missed the initial ClientHello handshake
+  for (const flow of flowMap.values()) {
+    if (flow.proto === 'TCP' && (flow.serverPort === 443 || flow.serverPort === 8443) && flow.domain) {
+      const dedupKey = `${flow.domain}|${flow.clientIP}|${flow.serverIP}|${flow.serverPort}`;
+      if (!seenTlsKeys.has(dedupKey) && tlsRecords.length < MAX_TLS_RECORDS) {
+        seenTlsKeys.add(dedupKey);
+        tlsRecords.push({
+          sni: flow.domain,
+          clientIP: flow.clientIP,
+          serverIP: flow.serverIP,
+          serverPort: flow.serverPort,
+          tlsVersion: 'TLS (DNS-Correlated)',
+          alpn: 'h2/http1.1'
+        });
+      }
+    }
+  }
+
   // Compute Behavioral Flow Metrics (Beaconing Jitter, Duration, Byte Asymmetry)
   const flowBehaviors = [];
   for (const flow of flowMap.values()) {
@@ -484,25 +555,25 @@ self.onmessage = function (e) {
     let avgIntervalSec = null;
     let jitterPct = null;
 
-    if (flow.outboundTs.length >= 4) {
+    if (flow.outboundTs.length >= 8) {
       const intervals = [];
       for (let i = 1; i < flow.outboundTs.length; i++) {
         const delta = flow.outboundTs[i] - flow.outboundTs[i - 1];
-        if (delta >= 1.0 && delta <= 3600) intervals.push(delta);
+        if (delta >= 2.0 && delta <= 3600) intervals.push(delta);
       }
 
-      if (intervals.length >= 3) {
+      if (intervals.length >= 7) {
         const mean = intervals.reduce((a, b) => a + b, 0) / intervals.length;
         const variance = intervals.reduce((sum, v) => sum + Math.pow(v - mean, 2), 0) / intervals.length;
         const stdDev = Math.sqrt(variance);
-        const cv = mean > 0 ? stdDev / mean : 1; // Coefficient of Variation (0 = metronome, >0.5 = random human)
+        const cv = mean > 0 ? stdDev / mean : 1;
 
         avgIntervalSec = Number(mean.toFixed(2));
         jitterPct = Number((cv * 100).toFixed(1));
 
-        if (cv <= 0.15) beaconScore = 95;
-        else if (cv <= 0.25) beaconScore = 80;
-        else if (cv <= 0.35) beaconScore = 65;
+        if (cv <= 0.12) beaconScore = 95;
+        else if (cv <= 0.22) beaconScore = 80;
+        else if (cv <= 0.30) beaconScore = 65;
       }
     }
 
@@ -511,7 +582,7 @@ self.onmessage = function (e) {
       serverIP: flow.serverIP,
       serverPort: flow.serverPort,
       proto: flow.proto,
-      domain: flow.domain || ipToDomain.get(flow.serverIP) || '',
+      domain: flow.domain || (ipToDomain.has(flow.serverIP) ? resolveRootDomain(ipToDomain.get(flow.serverIP)) : ''),
       packets: flow.packets,
       bytesOut: flow.bytesOut,
       bytesIn: flow.bytesIn,
